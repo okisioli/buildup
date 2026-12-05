@@ -5,7 +5,7 @@ if (args.Length == 1 && args[0] is "--help" or "-h")
 {
     Console.WriteLine("Usage: buildup");
     Console.WriteLine("Deletes ignored files in the current or nearest containing Git repository, or repositories below the current directory.");
-    Console.WriteLine("Previews cleanup; use Up/Down to select, Right/+ to expand, Left/- to collapse the folder or its parent, Delete to clean, and Enter to confirm.");
+    Console.WriteLine("Previews cleanup; use Up/Down to select, Right/+ to expand, Left/- to collapse the folder or its parent, Delete to prepare cleanup, and Enter to confirm.");
     return 0;
 }
 
@@ -17,7 +17,7 @@ if (args.Length > 0)
 
 var interactiveScreen = !Console.IsOutputRedirected && !Console.IsInputRedirected
     && AnsiConsole.Profile.Capabilities.Ansi && AnsiConsole.Profile.Capabilities.Interactive;
-CleanupPlan? finalPlan = null;
+CleanupPreview? finalPlan = null;
 var finalResult = new CleanupResult(0, 0, 0, Array.Empty<string>());
 var exitErrors = new List<string>();
 using var cancellation = new CancellationTokenSource();
@@ -28,7 +28,7 @@ ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
     cancellation.Cancel();
 };
 Console.CancelKeyPress += cancelHandler;
-var previousTreatControlCAsInput = Console.TreatControlCAsInput;
+var previousTreatControlCAsInput = interactiveScreen && Console.TreatControlCAsInput;
 if (interactiveScreen)
     Console.TreatControlCAsInput = true;
 if (interactiveScreen)
@@ -67,13 +67,13 @@ try
         finalResult = PickFolders(cleaner, plan, cancellation.Token);
         return finalResult.Errors.Count == 0 ? 0 : 1;
     }
-    if (plan.Entries.Count == 0)
+    if (plan.Folders.All(folder => folder.Candidates == 0))
     {
         Console.WriteLine("No folders to clean.");
         return plan.Errors.Count == 0 ? 0 : 1;
     }
 
-    Console.WriteLine($"Estimated disk space savings: {FormatSize(plan.BytesToDelete)}.");
+    Console.WriteLine($"Estimated disk space savings: {FormatSize(plan.EstimatedBytes)}.");
     Console.WriteLine();
     PrintCleanupFolders(plan, false);
     Console.WriteLine("Interactive terminal required for keyboard cleanup. Nothing deleted.");
@@ -145,7 +145,7 @@ static string? FindContainingRepository(string path)
     return null;
 }
 
-static CleanupPlan Scan(ArtifactCleaner cleaner, string root, bool animate, CancellationToken cancellationToken)
+static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, CancellationToken cancellationToken)
 {
     var folders = 0;
 
@@ -198,7 +198,6 @@ static CleanupPlan Scan(ArtifactCleaner cleaner, string root, bool animate, Canc
     {
         var task = context.AddTask("Scanning for Git repositories...");
         task.IsIndeterminate = true;
-        string? lastPhase = null;
         var result = cleaner.Prepare(root, folder =>
         {
             CheckCancellation();
@@ -207,26 +206,6 @@ static CleanupPlan Scan(ArtifactCleaner cleaner, string root, bool animate, Canc
             column.Detail = Path.GetRelativePath(root, folder);
             if (column.Detail == ".")
                 column.Detail = new DirectoryInfo(root).Name;
-            context.Refresh();
-        }, (phase, current, total) =>
-        {
-            CheckCancellation();
-            // Counters identify the active repository; the bar counts completed ones.
-            if (phase != lastPhase)
-            {
-                task.Value = 0;
-                task.MaxValue = Math.Max(1, total);
-                lastPhase = phase;
-            }
-            task.IsIndeterminate = false;
-            task.Value = Math.Max(0, current - 1);
-            task.Description = $"{phase} ({current}/{total})...";
-            column.Detail = "";
-            context.Refresh();
-        }, detail =>
-        {
-            CheckCancellation();
-            column.Detail = detail;
             context.Refresh();
         });
         task.Value = task.MaxValue;
@@ -238,19 +217,21 @@ static CleanupPlan Scan(ArtifactCleaner cleaner, string root, bool animate, Canc
     return plan;
 }
 
-static List<(string Path, long Bytes, int Remaining, bool HasChildren)> CleanupFolders(CleanupPlan plan,
-    HashSet<string>? deleted = null, IEnumerable<string>? pendingRepositories = null)
+static List<(string Path, long Bytes, int Remaining, bool HasChildren)> CleanupFolders(CleanupPreview plan,
+    IReadOnlyDictionary<string, FolderEstimate>? revised = null, IEnumerable<string>? pendingRepositories = null)
 {
     var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     var sizes = new Dictionary<string, (long Bytes, int Remaining)>(comparer);
-    foreach (var entry in plan.Entries)
+    foreach (var estimate in plan.Folders)
     {
-        var folder = DisplayFolder(plan, entry.IsDirectory ? entry.Path : Path.GetDirectoryName(entry.Path)!);
+        var current = revised?.GetValueOrDefault(estimate.Path) ?? estimate;
+        if (estimate.Candidates == 0 && current.Candidates == 0)
+            continue;
+        var folder = current.Path;
         while (true)
         {
             var previous = sizes.GetValueOrDefault(folder);
-            var pending = deleted is null || !deleted.Contains(entry.Path);
-            sizes[folder] = (previous.Bytes + (pending ? entry.Bytes : 0), previous.Remaining + (pending ? 1 : 0));
+            sizes[folder] = (previous.Bytes + current.Bytes, previous.Remaining + current.Candidates);
             if (comparer.Equals(folder, plan.RootPath))
                 break;
             folder = Path.GetDirectoryName(folder)!;
@@ -289,7 +270,7 @@ static List<(string Path, long Bytes, int Remaining, bool HasChildren)> CleanupF
     }
 }
 
-static void PrintCleanupFolders(CleanupPlan plan, bool highlight)
+static void PrintCleanupFolders(CleanupPreview plan, bool highlight)
 {
     foreach (var row in CleanupFolders(plan))
     {
@@ -305,25 +286,30 @@ static void PrintCleanupFolders(CleanupPlan plan, bool highlight)
     }
 }
 
-static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, CancellationToken cancellationToken)
+static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, CancellationToken cancellationToken)
 {
     var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     CleanupCalculation? latest = null;
     var completed = new HashSet<string>(comparer);
     var prepared = plan;
-    var calculation = Task.Run(() => cleaner.Calculate(prepared,
+    var calculation = Task.Run(() => cleaner.Estimate(prepared,
         onUpdate: update => Interlocked.Exchange(ref latest, update),
         cancellationToken: cancellation.Token));
     var animation = System.Diagnostics.Stopwatch.StartNew();
     var waiting = false;
     var calculationFinished = false;
+    Task<CleanupPlan>? preparation = null;
+    CancellationTokenSource? preparationCancellation = null;
+    CleanupPlan? checkedPlan = null;
+    string? preparationPath = null;
     bool IsCalculating(string folder) => plan.RepositoryRoots
         .Any(repository => IsAtOrBelow(repository, folder) && !completed.Contains(repository));
 
     var deleted = new HashSet<string>(comparer);
+    var revised = new Dictionary<string, FolderEstimate>(comparer);
     var expanded = new HashSet<string>(comparer);
-    var allRows = CleanupFolders(plan, deleted, plan.RepositoryRoots);
+    var allRows = CleanupFolders(plan, revised, plan.RepositoryRoots);
     var rows = VisibleRows();
     var saved = allRows.ToDictionary(row => row.Path, _ => 0L, comparer);
     var errors = new List<string>();
@@ -334,18 +320,35 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
     var selected = 0;
     var confirming = false;
     var deleting = false;
-    var status = "Calculating cleanup sizes; empty branches are removed as counting finishes.";
+    var status = "Estimating ignored sizes; cleanup checks run only for the folder you choose.";
+
+    void CancelConfirmation()
+    {
+        confirming = waiting = false;
+        checkedPlan = null;
+        preparationCancellation?.Cancel();
+    }
+
+    void UpdateCheckedTotals(CleanupPlan cleanup)
+    {
+        foreach (var repository in cleanup.RepositoryRoots)
+        {
+            var remaining = cleanup.Entries.Where(entry => !deleted.Contains(entry.Path)
+                && IsAtOrBelow(entry.Path, repository)).ToArray();
+            revised[repository] = new FolderEstimate(repository, remaining.Sum(entry => entry.Bytes), remaining.Length);
+        }
+    }
 
     void RebuildRows()
     {
         var selectedPath = rows.Count > 0 ? rows[selected].Path : null;
-        allRows = CleanupFolders(plan, deleted,
+        allRows = CleanupFolders(plan, revised,
             plan.RepositoryRoots.Where(repository => !completed.Contains(repository)));
         rows = VisibleRows();
         var newSelection = selectedPath is null ? -1
             : rows.FindIndex(row => comparer.Equals(row.Path, selectedPath));
         if (newSelection < 0)
-            confirming = waiting = false;
+            CancelConfirmation();
         selected = newSelection >= 0 ? newSelection : Math.Clamp(selected, 0, Math.Max(0, rows.Count - 1));
         foreach (var row in allRows)
             saved.TryAdd(row.Path, 0);
@@ -370,7 +373,7 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
     {
         var lines = new List<Spectre.Console.Rendering.IRenderable>
         {
-            new Text("Folders to clean (sizes include all descendants):"), new Text("")
+            new Text("Folders to clean (estimated sizes include all descendants):"), new Text("")
         };
         for (var i = 0; i < rows.Count; i++)
         {
@@ -398,7 +401,9 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
                     line.Append("  ").Append($"{FormatSize(saved[row.Path])} saved", Constants.SavedSize);
             }
             if (i == selected && confirming)
-                line.Append("  ").Append(waiting ? "Still calculating, please wait" : "Press Enter to confirm cleanup",
+                line.Append("  ").Append(preparation is not null ? "Preparing cleanup, please wait"
+                    : waiting ? "Still estimating, please wait"
+                    : $"Press Enter to confirm cleanup ({FormatSize(checkedPlan?.BytesToDelete ?? 0)})",
                     Constants.ConfirmationMessage);
             lines.Add(line);
         }
@@ -407,15 +412,17 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
             .Append(FormatSize(bytes), Constants.TotalSavedSize).Append("."));
         lines.Add(new Text($"Deleted {files} files and {directories} directories."));
         lines.Add(new Text(status));
+        foreach (var skipped in plan.SkippedRepositories)
+            lines.Add(new Paragraph("SKIP", Constants.SkippedLabel).Append(" ").Append(skipped, Constants.SkippedDetail));
         foreach (var error in attemptErrors)
             lines.Add(new Text(error, Constants.CleanupErrorHeading));
         if (!deleting)
         {
             lines.Add(new Text(""));
             lines.Add(new Text(confirming && waiting
-                ? "Still calculating, please wait; arrow keys, +/- or Esc cancel confirmation."
+                ? "Please wait; arrow keys, +/- or Esc cancel cleanup preparation."
                 : confirming ? "Enter confirms cleanup of the selected folder and descendants; arrow keys, +/- or Esc cancel confirmation."
-                : "Up/Down navigate; Right/+ expand; Left/- collapse folder or parent; Delete cleans; Enter confirms; Esc exits."));
+                : "Up/Down navigate; Right/+ expand; Left/- collapse folder or parent; Delete prepares cleanup; Enter confirms; Esc exits."));
         }
         return new Rows(lines);
     }
@@ -437,7 +444,7 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
                 var update = Interlocked.Exchange(ref latest, null);
                 if (update is not null && !calculationFinished)
                 {
-                    plan = update.Plan;
+                    plan = update.Preview;
                     completed = new HashSet<string>(update.CompletedRepositories, comparer);
                     RebuildRows();
                 }
@@ -448,10 +455,51 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
                     errors.AddRange(plan.Errors);
                     calculationFinished = true;
                     RebuildRows();
-                    status = plan.Entries.Count == 0 ? "No folders to clean. Press Esc to exit."
-                        : "Cleanup removes previewed artifacts, including descendants; repository roots are preserved.";
+                    status = plan.Folders.All(folder => folder.Candidates == 0) ? "No folders to clean. Press Esc to exit."
+                        : "Sizes are estimates. Delete prepares the selected scope; Enter confirms its checked cleanup plan.";
                 }
-                if (confirming && waiting && !IsCalculating(rows[selected].Path))
+                if (preparation is not null && preparation.IsCompleted)
+                {
+                    try
+                    {
+                        var result = preparation.GetAwaiter().GetResult();
+                        if (confirming && rows.Count > 0 && comparer.Equals(rows[selected].Path, preparationPath))
+                        {
+                            checkedPlan = result;
+                            errors.AddRange(result.Errors);
+                            errors.AddRange(result.SkippedRepositories);
+                            foreach (var error in result.Errors.Concat(result.SkippedRepositories))
+                                attemptErrors.Add(error);
+                            deleted.Clear();
+                            UpdateCheckedTotals(result);
+                            RebuildRows();
+                            waiting = false;
+                            if (result.Entries.Count == 0)
+                            {
+                                CancelConfirmation();
+                                status = "No eligible artifacts remain in the selected scope.";
+                            }
+                            else
+                                status = $"Checked cleanup size: {FormatSize(result.BytesToDelete)}. Press Enter to confirm.";
+                        }
+                    }
+                    catch (OperationCanceledException) when (preparationCancellation!.IsCancellationRequested) { }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                        or InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException)
+                    {
+                        errors.Add(ex.Message);
+                        attemptErrors.Add(ex.Message);
+                        CancelConfirmation();
+                        status = "Cleanup preparation failed. Nothing deleted.";
+                    }
+                    finally
+                    {
+                        preparation = null;
+                        preparationCancellation!.Dispose();
+                        preparationCancellation = null;
+                    }
+                }
+                if (confirming && waiting && preparation is null && !IsCalculating(rows[selected].Path))
                     confirming = waiting = false;
                 Refresh();
                 if (!Console.KeyAvailable)
@@ -467,18 +515,18 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
                 {
                     if (!confirming)
                         break;
-                    confirming = false;
+                    CancelConfirmation();
                 }
                 else if (rows.Count == 0)
                     continue;
                 else if (key is ConsoleKey.UpArrow or ConsoleKey.DownArrow)
                 {
-                    confirming = false;
+                    CancelConfirmation();
                     selected = (selected + (key == ConsoleKey.UpArrow ? rows.Count - 1 : 1)) % rows.Count;
                 }
                 else if (key is ConsoleKey.RightArrow or ConsoleKey.LeftArrow || input.KeyChar is '+' or '-')
                 {
-                    confirming = false;
+                    CancelConfirmation();
                     var row = rows[selected];
                     if (key == ConsoleKey.RightArrow || input.KeyChar == '+')
                     {
@@ -491,19 +539,33 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
 
                     rows = VisibleRows();
                 }
-                else if (key == ConsoleKey.Delete && (IsCalculating(rows[selected].Path) || rows[selected].Remaining > 0))
+                else if (key == ConsoleKey.Delete && preparation is null
+                    && (IsCalculating(rows[selected].Path) || rows[selected].Remaining > 0))
                 {
                     confirming = true;
                     waiting = IsCalculating(rows[selected].Path);
+                    checkedPlan = null;
+                    if (!waiting)
+                    {
+                        var preview = plan;
+                        preparationPath = rows[selected].Path;
+                        var selectedPath = preparationPath;
+                        preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                        var token = preparationCancellation.Token;
+                        preparation = Task.Run(() => cleaner.PrepareCleanup(preview, selectedPath, cancellationToken: token));
+                        waiting = true;
+                        status = "Preparing cleanup for the selected scope; checking current Git rules and eligible files...";
+                    }
                 }
-                else if (key == ConsoleKey.Enter && confirming && !waiting && !IsCalculating(rows[selected].Path))
+                else if (key == ConsoleKey.Enter && confirming && !waiting && checkedPlan is not null
+                    && !IsCalculating(rows[selected].Path))
                 {
                     confirming = false;
                     deleting = true;
                     status = "Deleting selected artifacts; rechecking Git ignore rules...";
                     Refresh();
                     var removed = 0;
-                    var result = cleaner.Delete(plan.ForFolder(rows[selected].Path), onDeleted: entry =>
+                    var result = cleaner.Delete(checkedPlan, onDeleted: entry =>
                     {
                         deleted.Add(entry.Path);
                         foreach (var row in allRows)
@@ -522,6 +584,8 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
                     errors.AddRange(result.Errors);
                     if (result.Errors.Count > 0)
                         attemptErrors.Add($"ERROR: {result.Errors.Count} files couldn't be deleted");
+                    UpdateCheckedTotals(checkedPlan);
+                    checkedPlan = null;
                     RebuildRows();
                     status = allRows.Any(row => row.Remaining > 0 || IsCalculating(row.Path))
                         ? "Remaining items can be cleaned; failed or changed items are preserved and can be retried."
@@ -536,11 +600,29 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPlan plan, Canc
     finally
     {
         cancellation.Cancel();
+        preparationCancellation?.Cancel();
         try
         {
             calculation.GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        if (preparation is not null)
+        {
+            try
+            {
+                preparation.GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (preparationCancellation!.IsCancellationRequested) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException)
+            {
+                errors.Add(ex.Message);
+            }
+            finally
+            {
+                preparationCancellation!.Dispose();
+            }
+        }
     }
     if (!calculationFinished)
         errors.AddRange(plan.Errors);
@@ -560,9 +642,6 @@ static bool IsAtOrBelow(string path, string parent)
         || path.StartsWith(Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar,
             comparison);
 }
-
-static string DisplayFolder(CleanupPlan plan, string folder) =>
-    plan.RepositoryRoots.FirstOrDefault(repository => IsAtOrBelow(folder, repository)) ?? folder;
 
 static string FormatFolder(string root, string folder) =>
     new string(' ', Math.Max(0, FolderDepth(root, folder) - 1) * 2) + new DirectoryInfo(folder).Name;

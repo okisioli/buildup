@@ -375,14 +375,19 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
         {
             new Text("Folders to clean (estimated sizes include all descendants):"), new Text("")
         };
+        var spinnerFrames = Spinner.Known.Line.Frames;
+        var spinner = $"{spinnerFrames[(int)(animation.ElapsedMilliseconds / 100 % spinnerFrames.Count)]} ";
         for (var i = 0; i < rows.Count; i++)
         {
             var row = rows[i];
             var label = FormatFolder(plan.RootPath, row.Path);
             var isSelected = i == selected;
             var calculating = IsCalculating(row.Path);
-            var marker = calculating ? $"{Spinner.Known.Line.Frames[(int)(animation.ElapsedMilliseconds / 100 % Spinner.Known.Line.Frames.Count)]} "
-                : row.HasChildren && (i == selected || expanded.Contains(row.Path)) ? "> " : "  ";
+            var preparing = isSelected && confirming && preparation is not null;
+            var marker = preparing || calculating ? spinner
+                : row.HasChildren && (isSelected || expanded.Contains(row.Path)) ? "> " : "  ";
+            var markerStyle = preparing ? Constants.ConfirmationMessage
+                : calculating ? Constants.CalculatingSpinner : Style.Plain;
             var pendingCleanup = confirming && IsAtOrBelow(row.Path, rows[selected].Path);
             var nameStyle = pendingCleanup
                 ? isSelected ? Constants.ConfirmationFolder : Constants.ConfirmationDescendant
@@ -390,7 +395,7 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                 : row.Remaining == 0 ? (isSelected ? Constants.SelectedCompletedFolder : Constants.CompletedFolder)
                 : isSelected ? Constants.SelectedFolder : Constants.FolderName;
             var sizeStyle = pendingCleanup ? Constants.ConfirmationSize : Constants.FolderSize;
-            var line = new Paragraph(marker, calculating ? Constants.CalculatingSpinner : Style.Plain)
+            var line = new Paragraph(marker, markerStyle)
                 .Append(label, nameStyle).Append("  ");
             if (row.Remaining == 0 && !calculating)
                 line.Append($"{FormatSize(saved.GetValueOrDefault(row.Path))} saved", Constants.SavedSize);
@@ -400,8 +405,8 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                 if (saved.GetValueOrDefault(row.Path) > 0)
                     line.Append("  ").Append($"{FormatSize(saved[row.Path])} saved", Constants.SavedSize);
             }
-            if (i == selected && confirming)
-                line.Append("  ").Append(preparation is not null ? "Preparing cleanup, please wait"
+            if (isSelected && confirming)
+                line.Append("  ").Append(preparing ? "Preparing cleanup, please wait"
                     : waiting ? "Still estimating, please wait"
                     : $"Press Enter to confirm cleanup ({FormatSize(checkedPlan?.BytesToDelete ?? 0)})",
                     Constants.ConfirmationMessage);

@@ -1,40 +1,56 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 
 namespace Buildup.Core;
 
-public sealed class ArtifactCleaner
+public sealed partial class ArtifactCleaner
 {
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    public CleanupPlan Scan(string rootPath, Action<string>? onScanning = null,
+    public CleanupPreview Scan(string rootPath, Action<string>? onScanning = null,
         Action<string, int, int>? onProgress = null, Action<string>? onDetail = null)
-        => Calculate(Prepare(rootPath, onScanning, onProgress, onDetail), onProgress, onDetail);
+        => Estimate(Prepare(rootPath, onScanning), onProgress, onDetail);
 
-    public CleanupPlan Prepare(string rootPath, Action<string>? onScanning = null,
-        Action<string, int, int>? onProgress = null, Action<string>? onDetail = null)
+    /// <summary>Discovers repositories without preparing their deletion inventories.</summary>
+    public CleanupPreview Prepare(string rootPath, Action<string>? onScanning = null)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException(root);
         if (IsLink(root))
             throw new ArgumentException("The scan root must not be a symbolic link or junction.", nameof(rootPath));
+        var errors = new List<string>();
+        var candidates = new HashSet<string>(PathComparer);
+        var metadata = new HashSet<string>(PathComparer);
+        Discover(root, candidates, metadata, errors, onScanning);
+        return new CleanupPreview(root, candidates, metadata, Array.Empty<FolderEstimate>(),
+            errors.AsReadOnly(), Array.Empty<string>());
+    }
 
+    /// <summary>Validates and inventories only the selected scope, before confirmation.</summary>
+    /// <remarks>Estimates do not authorize deletion. The returned plan captures the files
+    /// currently eligible in this scope; Delete rechecks that plan before removing them.</remarks>
+    public CleanupPlan PrepareCleanup(CleanupPreview preview, string folderPath,
+        Action<string>? onDetail = null, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folderPath));
+        if (!PathComparer.Equals(folder, preview.RootPath) && !IsWithin(folder, preview.RootPath))
+            throw new ArgumentException("The selected folder must be within the scan root.", nameof(folderPath));
+        EnsureWithinScan(folder, preview.RootPath);
+        var root = preview.RootPath;
+        var candidates = preview.RepositoryRoots.Where(repository => PathComparer.Equals(repository, folder)
+            || IsWithin(repository, folder) || IsWithin(folder, repository)).ToArray();
+        var repositories = new HashSet<string>(PathComparer);
+        var metadata = new HashSet<string>(preview.Metadata, PathComparer);
         var errors = new List<string>();
         var skippedRepositories = new List<string>();
-        var candidates = new HashSet<string>(PathComparer);
-        var repositories = new HashSet<string>(PathComparer);
-        var metadata = new HashSet<string>(PathComparer);
-        // Only explicit working-tree roots at or below the scan root are eligible.
-        // In particular, an ancestor repository must not turn Downloads into a cleanup target.
-        Discover(root, candidates, metadata, errors, onScanning);
-        var validated = 0;
         foreach (var repository in candidates)
         {
-            onProgress?.Invoke("Validating repositories", ++validated, candidates.Count);
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureWithinScan(repository, preview.RootPath);
             onDetail?.Invoke($"{repository}\n  Checking working-tree root");
-            var topLevel = Git(repository, "rev-parse", "--show-toplevel");
+            var topLevel = Git(repository, cancellationToken, "rev-parse", "--show-toplevel");
             if (topLevel.ExitCode != 0 || !PathComparer.Equals(repository,
                 Path.TrimEndingDirectorySeparator(Path.GetFullPath(topLevel.Output.TrimEnd('\r', '\n')))))
             {
@@ -49,7 +65,7 @@ public sealed class ArtifactCleaner
             foreach (var option in new[] { "--absolute-git-dir", "--git-common-dir" })
             {
                 onDetail?.Invoke($"{repository}\n  Locating Git metadata");
-                var location = Git(repository, "rev-parse", "--path-format=absolute", option);
+                var location = Git(repository, cancellationToken, "rev-parse", "--path-format=absolute", option);
                 if (location.ExitCode != 0)
                 {
                     metadata.Add(repository);
@@ -62,111 +78,39 @@ public sealed class ArtifactCleaner
             if (valid)
                 repositories.Add(repository);
         }
-        return new CleanupPlan(root, repositories, metadata, Array.Empty<CleanupEntry>(), 0,
+        var prepared = new CleanupPlan(root, repositories, metadata, Array.Empty<CleanupEntry>(), 0,
             errors.AsReadOnly(), skippedRepositories.AsReadOnly());
+        return CalculateRepository(prepared, onDetail, folder, cancellationToken);
     }
 
-    public CleanupPlan Calculate(CleanupPlan prepared, Action<string, int, int>? onProgress = null,
-        Action<string>? onDetail = null, Action<CleanupCalculation>? onUpdate = null,
-        CancellationToken cancellationToken = default)
+    private static void EnsureWithinScan(string path, string root)
     {
-        var gate = new object();
-        var results = new Dictionary<string, CleanupPlan>(PathComparer);
-        var completed = new HashSet<string>(PathComparer);
-        var started = 0;
-
-        // Worker-local plans keep measurement and directory traversal independent. Only
-        // immutable snapshots and callbacks cross the gate, including noninteractive output.
-        CleanupPlan Snapshot()
+        for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
         {
-            var plans = prepared.Repositories.Order(PathComparer)
-                .Where(results.ContainsKey).Select(repository => results[repository]).ToArray();
-            return new CleanupPlan(prepared.RootPath, prepared.Repositories, prepared.Metadata,
-                Array.AsReadOnly(plans.SelectMany(plan => plan.Entries).ToArray()),
-                plans.Sum(plan => plan.BytesToDelete),
-                Array.AsReadOnly(prepared.Errors.Concat(plans.SelectMany(plan => plan.Errors)).ToArray()),
-                prepared.SkippedRepositories);
+            if (IsLink(current))
+                throw new InvalidOperationException($"Refusing cleanup through a link or junction: {current}");
+            if (PathComparer.Equals(current, root))
+                return;
         }
-
-        // Rotate among top-level branches instead of filling all worker slots from
-        // the first branch. A branch has at most one repository being measured at a time.
-        var branches = prepared.Repositories
-            .GroupBy(repository => Path.GetRelativePath(prepared.RootPath, repository)
-                .Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], 2)[0], PathComparer)
-            .OrderBy(group => group.Key, PathComparer)
-            .Select(group => new Queue<string>(group
-                .OrderBy(path => path.Count(character => character == Path.DirectorySeparatorChar
-                    || character == Path.AltDirectorySeparatorChar))
-                .ThenBy(path => path, PathComparer)))
-            .ToArray();
-        var pending = new ConcurrentQueue<Queue<string>>(branches);
-        var workerCount = Math.Min(branches.Length, Math.Min(4, Environment.ProcessorCount));
-        Parallel.ForEachAsync(Enumerable.Range(0, workerCount), new ParallelOptions
-        {
-            MaxDegreeOfParallelism = Math.Max(1, workerCount),
-            CancellationToken = cancellationToken
-        }, (_, workerCancellation) =>
-        {
-            while (pending.TryDequeue(out var branch))
-            {
-                workerCancellation.ThrowIfCancellationRequested();
-                var repository = branch.Dequeue();
-                lock (gate)
-                    onProgress?.Invoke("Calculating results", ++started, prepared.Repositories.Count);
-                var scoped = new CleanupPlan(prepared.RootPath, new HashSet<string>(PathComparer) { repository },
-                    prepared.Metadata, Array.Empty<CleanupEntry>(), 0, Array.Empty<string>(), Array.Empty<string>());
-                CalculateRepository(scoped, onDetail is null ? null : detail =>
-                {
-                    lock (gate)
-                        onDetail(detail);
-                }, update =>
-                {
-                    lock (gate)
-                    {
-                        results[repository] = update.Plan;
-                        completed.UnionWith(update.CompletedRepositories);
-                        onUpdate?.Invoke(new CleanupCalculation(Snapshot(),
-                            Array.AsReadOnly(completed.Order(PathComparer).ToArray())));
-                    }
-                }, workerCancellation);
-                if (branch.Count > 0)
-                    pending.Enqueue(branch);
-            }
-            return ValueTask.CompletedTask;
-        }).GetAwaiter().GetResult();
-        return Snapshot();
+        throw new ArgumentException("The selected folder must be within the scan root.");
     }
 
     private static CleanupPlan CalculateRepository(CleanupPlan prepared, Action<string>? onDetail,
-        Action<CleanupCalculation> onUpdate, CancellationToken cancellationToken)
+        string folder, CancellationToken cancellationToken)
     {
         var root = prepared.RootPath;
         var repositories = prepared.Repositories;
         var metadata = prepared.Metadata;
         var errors = prepared.Errors.ToList();
         var entries = new List<CleanupEntry>();
-        var completed = new List<string>();
         long bytesToDelete = 0;
         var files = 0;
         var directories = 0;
         var lastDetail = Stopwatch.GetTimestamp();
-        var lastUpdate = Stopwatch.GetTimestamp();
-
-        CleanupPlan Snapshot() => new(root, repositories, metadata, Array.AsReadOnly(entries.ToArray()),
-            bytesToDelete, Array.AsReadOnly(errors.ToArray()), prepared.SkippedRepositories);
-
-        void Publish(bool force = false)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (onUpdate is null || (!force && Stopwatch.GetElapsedTime(lastUpdate).TotalMilliseconds < 100))
-                return;
-            lastUpdate = Stopwatch.GetTimestamp();
-            onUpdate(new CleanupCalculation(Snapshot(), Array.AsReadOnly(completed.ToArray())));
-        }
 
         void ReportDetail(string repository, string activity, string? path = null, bool force = false)
         {
-            Publish();
+            cancellationToken.ThrowIfCancellationRequested();
             if (onDetail is null || (!force && Stopwatch.GetElapsedTime(lastDetail).TotalMilliseconds < 100))
                 return;
             lastDetail = Stopwatch.GetTimestamp();
@@ -183,9 +127,9 @@ public sealed class ArtifactCleaner
             {
                 // Git supplies untracked ignored paths, so tracked files are never candidates.
                 ReportDetail(repository, "Asking Git for ignored files", force: true);
-                var ignoredFiles = IgnoredPaths(repository, false, cancellationToken);
+                var ignoredFiles = IgnoredPaths(repository, false, cancellationToken, folder);
                 ReportDetail(repository, "Asking Git for ignored folders", force: true);
-                var ignoredDirectories = IgnoredPaths(repository, true, cancellationToken);
+                var ignoredDirectories = IgnoredPaths(repository, true, cancellationToken, folder);
                 var directoryCandidates = new HashSet<string>(PathComparer);
                 var removed = new HashSet<string>(PathComparer);
                 var safeDirectories = new Dictionary<string, bool>(PathComparer);
@@ -213,7 +157,7 @@ public sealed class ArtifactCleaner
                 ReportDetail(repository, "Finding ignored subfolders", force: true);
                 foreach (var path in ignoredDirectories.Where(Directory.Exists))
                     CollectDirectories(path, repository, metadata, safeDirectories, directoryCandidates, errors,
-                        folder => ReportDetail(repository, "Finding ignored subfolders", folder));
+                        directory => ReportDetail(repository, "Finding ignored subfolders", directory));
 
                 ReportDetail(repository, $"Checking {directoryCandidates.Count:N0} artifact folders", force: true);
                 foreach (var path in directoryCandidates.OrderByDescending(path => path.Length))
@@ -239,11 +183,10 @@ public sealed class ArtifactCleaner
             {
                 errors.Add($"{repository}: {ex.Message}");
             }
-            completed.Add(repository);
-            Publish(force: true);
         }
 
-        return Snapshot();
+        return new CleanupPlan(root, repositories, metadata, entries.AsReadOnly(), bytesToDelete,
+            errors.AsReadOnly(), prepared.SkippedRepositories);
     }
 
     public CleanupResult Delete(CleanupPlan plan, Action<string>? onRemoving = null,
@@ -263,6 +206,7 @@ public sealed class ArtifactCleaner
             {
                 // Recheck ignore rules and tracked status after confirmation. Only approved paths are eligible.
                 var ignored = new HashSet<string>(IgnoredPaths(repository, false), PathComparer);
+                var ignoredDirectories = IgnoredPaths(repository, true).Where(Directory.Exists).ToArray();
                 foreach (var entry in entries)
                 {
                     try
@@ -271,7 +215,9 @@ public sealed class ArtifactCleaner
                             continue;
                         if (entry.IsDirectory)
                         {
-                            if (!Directory.Exists(entry.Path) || Directory.EnumerateFileSystemEntries(entry.Path).Any())
+                            if (!ignoredDirectories.Any(directory => PathComparer.Equals(entry.Path, directory)
+                                    || IsWithin(entry.Path, directory))
+                                || !Directory.Exists(entry.Path) || Directory.EnumerateFileSystemEntries(entry.Path).Any())
                                 continue;
                             if (reported.Add(entry.Path))
                                 onRemoving?.Invoke(entry.Path);
@@ -335,11 +281,17 @@ public sealed class ArtifactCleaner
         }
     }
 
-    private static string[] IgnoredPaths(string repository, bool directories, CancellationToken cancellationToken = default)
+    private static string[] IgnoredPaths(string repository, bool directories, CancellationToken cancellationToken = default,
+        string? folder = null)
     {
-        var arguments = new List<string> { "ls-files", "--others", "--ignored", "--exclude-standard", "-z" };
+        var arguments = new List<string> { "--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard", "-z" };
         if (directories)
             arguments.Add("--directory");
+        if (folder is not null && IsWithin(folder, repository))
+        {
+            arguments.Add("--");
+            arguments.Add(Path.GetRelativePath(repository, folder));
+        }
         var result = Git(repository, cancellationToken, arguments.ToArray());
         if (result.ExitCode != 0)
             throw new InvalidOperationException(result.Error.Trim());
@@ -373,23 +325,24 @@ public sealed class ArtifactCleaner
             return false;
         if (metadata.Any(directory => PathComparer.Equals(path, directory) || IsWithin(path, directory)))
             return false;
-        return isDirectory ? IsSafeDirectory(path) : IsSafeDirectory(Path.GetDirectoryName(path)!)
+        return isDirectory ? IsSafeDirectory(path, repository, safeDirectories)
+            : IsSafeDirectory(Path.GetDirectoryName(path)!, repository, safeDirectories)
             && !IsGitMetadata(path) && !IsLink(path);
+    }
 
-        bool IsSafeDirectory(string directory)
-        {
-            if (safeDirectories is not null && safeDirectories.TryGetValue(directory, out var cached))
-                return cached;
+    private static bool IsSafeDirectory(string directory, string repository, Dictionary<string, bool>? safeDirectories)
+    {
+        if (safeDirectories is not null && safeDirectories.TryGetValue(directory, out var cached))
+            return cached;
 
-            // Check parents first so paths through junctions are never probed for Git markers.
-            var safe = PathComparer.Equals(directory, repository)
-                ? !IsGitMetadata(directory) && !IsLink(directory)
-                : IsSafeDirectory(Path.GetDirectoryName(directory)!) && !IsGitMetadata(directory)
-                    && !IsLink(directory) && !HasGitMarker(directory) && !IsGitDirectory(directory);
-            if (safeDirectories is not null)
-                safeDirectories[directory] = safe;
-            return safe;
-        }
+        // Check parents first so paths through junctions are never probed for Git markers.
+        var safe = PathComparer.Equals(directory, repository)
+            ? !IsGitMetadata(directory) && !IsLink(directory)
+            : IsSafeDirectory(Path.GetDirectoryName(directory)!, repository, safeDirectories) && !IsGitMetadata(directory)
+                && !IsLink(directory) && !HasGitMarker(directory) && !IsGitDirectory(directory);
+        if (safeDirectories is not null)
+            safeDirectories[directory] = safe;
+        return safe;
     }
 
     private static bool HasGitMarker(string directory)

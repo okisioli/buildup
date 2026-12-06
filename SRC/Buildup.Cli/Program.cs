@@ -1,5 +1,6 @@
 using Buildup.Core;
 using Spectre.Console;
+using Spectre.Console.Rendering;
 
 if (args.Length == 1 && args[0] is "--help" or "-h")
 {
@@ -42,19 +43,16 @@ try
     var plan = Scan(cleaner, root, animate, cancellation.Token);
     cancellation.Token.ThrowIfCancellationRequested();
     finalPlan = plan;
-    if (plan.SkippedRepositories.Count > 0)
-        Console.WriteLine();
-    foreach (var skipped in plan.SkippedRepositories)
+    if (animate && plan.RepositoryRoots.Count > 0)
     {
-        if (animate)
-        {
-            AnsiConsole.Write(new Paragraph("SKIP", Constants.SkippedLabel)
-                .Append(" ").Append(skipped, Constants.SkippedDetail));
-            AnsiConsole.WriteLine();
-        }
-        else
-            Console.WriteLine($"SKIP {skipped}");
+        (finalResult, finalPlan) = PickFolders(cleaner, plan, cancellation.Token);
+        return finalResult.Errors.Count == 0 ? 0 : 1;
     }
+    if (animate)
+        Console.WriteLine("Repository discovery complete.");
+    else
+        foreach (var skipped in plan.SkippedRepositories)
+            Console.WriteLine($"SKIP {skipped}");
     Console.WriteLine();
     var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     var singleRepository = plan.RepositoryRoots.Contains(plan.RootPath, comparer);
@@ -62,11 +60,6 @@ try
         Console.WriteLine(comparer.Equals(root, currentDirectory)
             ? $"This is a Git repository: {root}"
             : $"Using containing Git repository: {root}");
-    if (animate && plan.RepositoryRoots.Count > 0)
-    {
-        finalResult = PickFolders(cleaner, plan, cancellation.Token);
-        return finalResult.Errors.Count == 0 ? 0 : 1;
-    }
     if (plan.Folders.All(folder => folder.Candidates == 0))
     {
         Console.WriteLine("No folders to clean.");
@@ -96,6 +89,15 @@ finally
     Console.WriteLine();
     if (finalPlan is not null)
     {
+        if (interactiveScreen)
+        {
+            foreach (var skipped in finalPlan.SkippedRepositories)
+            {
+                AnsiConsole.Write(new Paragraph("SKIP", Constants.SkippedLabel)
+                    .Append(" ").Append(skipped, Constants.SkippedDetail));
+                AnsiConsole.WriteLine();
+            }
+        }
         AnsiConsole.Write(new Paragraph("Disk space saved: ")
             .Append(FormatSize(finalResult.BytesDeleted), Constants.TotalSavedSize).Append("."));
         AnsiConsole.WriteLine();
@@ -193,28 +195,26 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
         return plainPlan;
     }
 
-    var column = new ScanProgressColumn();
-    var plan = AnsiConsole.Progress().AutoClear(true).Columns(column).Start(context =>
+    var refreshTimer = System.Diagnostics.Stopwatch.StartNew();
+    return AnsiConsole.Live(Line("Finding Git repositories...")).AutoClear(true)
+        .Overflow(VerticalOverflow.Crop).Start(context =>
     {
-        var task = context.AddTask("Scanning for Git repositories...");
-        task.IsIndeterminate = true;
-        var result = cleaner.Prepare(root, folder =>
+        context.Refresh();
+        return cleaner.Prepare(root, folder =>
         {
             CheckCancellation();
             folders++;
-            task.Description = $"Scanning ({folders} folders):";
-            column.Detail = Path.GetRelativePath(root, folder);
-            if (column.Detail == ".")
-                column.Detail = new DirectoryInfo(root).Name;
+            if (refreshTimer.ElapsedMilliseconds < 100)
+                return;
+
+            var detail = Path.GetRelativePath(root, folder);
+            if (detail == ".")
+                detail = new DirectoryInfo(root).Name;
+            context.UpdateTarget(Line($"Scanning {folders} folders: {SingleLine(detail)}"));
             context.Refresh();
+            refreshTimer.Restart();
         });
-        task.Value = task.MaxValue;
-        task.StopTask();
-        context.Refresh();
-        return result;
     });
-    Console.WriteLine($"Scan complete: {folders} folders scanned.");
-    return plan;
 }
 
 static List<(string Path, long Bytes, int Remaining, bool HasChildren)> CleanupFolders(CleanupPreview plan,
@@ -286,7 +286,8 @@ static void PrintCleanupFolders(CleanupPreview plan, bool highlight)
     }
 }
 
-static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, CancellationToken cancellationToken)
+static (CleanupResult Result, CleanupPreview Preview) PickFolders(
+    ArtifactCleaner cleaner, CleanupPreview plan, CancellationToken cancellationToken)
 {
     var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -312,29 +313,23 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
     var rows = VisibleRows();
     var saved = allRows.ToDictionary(row => row.Path, _ => 0L, comparer);
     var errors = new List<string>();
-    var attemptErrors = new List<string>();
     var files = 0;
     var directories = 0;
     long bytes = 0;
     var selected = 0;
+    var firstVisible = 0;
     var confirming = false;
-    var deleting = false;
-    var status = "Estimating ignored sizes; cleanup checks run only for the folder you choose.";
+    var status = "";
+    var animatedRows = false;
 
     void CancelConfirmation()
     {
         if (confirming)
-            status = "Select a folder and press Delete to prepare cleanup.";
+            status = "";
         confirming = false;
         checkedPlan = null;
         if (preparation is { IsCompleted: false })
             preparationCancellation?.Cancel();
-    }
-
-    void ShowConfirmation(CleanupPlan cleanup)
-    {
-        checkedPlan = cleanup;
-        status = $"Checked cleanup size: {FormatSize(cleanup.BytesToDelete)}. Press Enter to confirm.";
     }
 
     void UpdateCheckedTotals(CleanupPlan cleanup, HashSet<string>? deleted = null)
@@ -377,21 +372,43 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
         return visible;
     }
 
-    Spectre.Console.Rendering.IRenderable Frame()
+    IRenderable Frame(int height, int spinnerFrame)
     {
-        var lines = new List<Spectre.Console.Rendering.IRenderable>
+        animatedRows = false;
+        if (height < 2)
+            return Line("Resize terminal (Esc exits)");
+
+        // Leave a spare terminal row for the live renderer and always leave room for the selection.
+        var showHeader = height >= 7;
+        var footerLines = height >= 5 ? 2 : height >= 3 ? 1 : 0;
+        var capacity = height - 1 - (showHeader ? 1 : 0) - footerLines;
+        var count = Math.Min(rows.Count, capacity);
+        firstVisible = Math.Clamp(firstVisible, 0, rows.Count - count);
+        if (count > 0)
+            firstVisible = Math.Clamp(firstVisible, Math.Max(0, selected - count + 1), selected);
+
+        var lines = new List<IRenderable>();
+        if (showHeader)
         {
-            new Text("Folders to clean (estimated sizes include all descendants):"), new Text("")
-        };
-        var spinnerFrames = Spinner.Known.Line.Frames;
-        var spinner = $"{spinnerFrames[(int)(animation.ElapsedMilliseconds / 100 % spinnerFrames.Count)]} ";
-        for (var i = 0; i < rows.Count; i++)
+            var range = count == 0 ? "0" : $"{firstVisible + 1}-{firstVisible + count}/{rows.Count}";
+            lines.Add(Line($"Folders {range} | Saved {FormatSize(bytes)}"));
+        }
+        if (count == 0)
+            lines.Add(Line("No folders to clean."));
+
+        var spinner = Spinner.Known.Line.Frames[spinnerFrame] + " ";
+        var confirmation = confirming
+            ? checkedPlan is not null ? $"Enter: clean {FormatSize(checkedPlan.BytesToDelete)}"
+                : IsCalculating(rows[selected].Path) ? "Waiting for estimate" : "Checking cleanup"
+            : "";
+        for (var i = firstVisible; i < firstVisible + count; i++)
         {
             var row = rows[i];
             var label = FormatFolder(plan.RootPath, row.Path);
             var isSelected = i == selected;
             var calculating = IsCalculating(row.Path);
             var preparing = isSelected && confirming && checkedPlan is null && !calculating;
+            animatedRows |= calculating || preparing;
             var marker = preparing || calculating ? spinner
                 : row.HasChildren && (isSelected || expanded.Contains(row.Path)) ? "> " : "  ";
             var markerStyle = preparing ? Constants.ConfirmationMessage
@@ -403,8 +420,10 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                 : row.Remaining == 0 ? (isSelected ? Constants.SelectedCompletedFolder : Constants.CompletedFolder)
                 : isSelected ? Constants.SelectedFolder : Constants.FolderName;
             var sizeStyle = pendingCleanup ? Constants.ConfirmationSize : Constants.FolderSize;
-            var line = new Paragraph(marker, markerStyle)
-                .Append(label, nameStyle).Append("  ");
+            var line = new Paragraph(marker, markerStyle) { Overflow = Overflow.Crop };
+            if (isSelected && confirming && footerLines == 0)
+                line.Append(confirmation + " | ", Constants.ConfirmationMessage);
+            line.Append(SingleLine(label), nameStyle).Append("  ");
             if (row.Remaining == 0 && !calculating)
                 line.Append($"{FormatSize(saved.GetValueOrDefault(row.Path))} saved", Constants.SavedSize);
             else
@@ -413,63 +432,63 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                 if (saved.GetValueOrDefault(row.Path) > 0)
                     line.Append("  ").Append($"{FormatSize(saved[row.Path])} saved", Constants.SavedSize);
             }
-            if (isSelected && confirming)
-                line.Append("  ").Append(preparing ? "Preparing cleanup, please wait"
-                    : calculating ? "Still estimating, please wait"
-                    : $"Press Enter to confirm cleanup ({FormatSize(checkedPlan?.BytesToDelete ?? 0)})",
-                    Constants.ConfirmationMessage);
             lines.Add(line);
         }
-        lines.Add(new Text(""));
-        lines.Add(new Paragraph("Disk space saved: ")
-            .Append(FormatSize(bytes), Constants.TotalSavedSize).Append("."));
-        lines.Add(new Text($"Deleted {files} files and {directories} directories."));
-        lines.Add(new Text(status));
-        foreach (var skipped in plan.SkippedRepositories)
-            lines.Add(new Paragraph("SKIP", Constants.SkippedLabel).Append(" ").Append(skipped, Constants.SkippedDetail));
-        foreach (var error in attemptErrors)
-            lines.Add(new Text(error, Constants.CleanupErrorHeading));
-        if (!deleting)
+        if (footerLines > 0)
         {
-            lines.Add(new Text(""));
-            lines.Add(new Text(confirming && checkedPlan is null
-                ? "Please wait; arrow keys, +/- or Esc cancel cleanup preparation."
-                : confirming ? "Enter confirms cleanup of the selected folder and descendants; arrow keys, +/- or Esc cancel confirmation."
-                : "Up/Down navigate; Right/+ expand; Left/- collapse folder or parent; Delete prepares cleanup; Enter confirms; Esc exits."));
+            var help = confirming ? "Esc: cancel"
+                : "Up/Down: move | +/-: tree | Del: prepare | Esc: exit";
+            var message = confirming ? confirmation : status;
+            if (message.Length == 0 && !calculationFinished)
+                message = "Estimating sizes";
+            var warnings = errors.Count + plan.SkippedRepositories.Count + plan.Errors.Count;
+            if (warnings > 0)
+                message = message.Length > 0 ? $"{message} | {warnings} warnings on exit" : $"{warnings} warnings on exit";
+            lines.Add(Line(message.Length > 0 ? message : help, confirming ? Constants.ConfirmationMessage : Style.Plain));
+            if (footerLines == 2 && message.Length > 0)
+                lines.Add(Line(help));
         }
         return new Rows(lines);
     }
 
     try
     {
-        // Render the whole list for now; a scrolling viewport is a separate change.
-        AnsiConsole.Live(Frame()).AutoClear(true).Overflow(VerticalOverflow.Visible).Start(context =>
+        var size = TerminalSize();
+        var spinnerFrame = SpinnerFrame();
+        AnsiConsole.Live(Frame(size.Height, spinnerFrame)).AutoClear(true).Overflow(VerticalOverflow.Crop).Start(context =>
         {
-            void Refresh()
+            void Refresh(bool changed)
             {
-                context.UpdateTarget(Frame());
+                var nextSize = TerminalSize();
+                var nextFrame = SpinnerFrame();
+                if (!changed && nextSize == size && (!animatedRows || nextFrame == spinnerFrame))
+                    return;
+
+                size = nextSize;
+                spinnerFrame = nextFrame;
+                context.UpdateTarget(Frame(size.Height, spinnerFrame));
                 context.Refresh();
             }
 
-            Refresh();
+            context.Refresh();
             while (!cancellationToken.IsCancellationRequested)
             {
+                var changed = false;
                 var update = Interlocked.Exchange(ref latest, null);
                 if (update is not null && !calculationFinished)
                 {
                     plan = update.Preview;
                     completed = new HashSet<string>(update.CompletedRepositories, comparer);
                     RebuildRows();
+                    changed = true;
                 }
                 if (!calculationFinished && calculation.IsCompleted)
                 {
                     plan = calculation.GetAwaiter().GetResult();
                     completed.UnionWith(plan.RepositoryRoots);
-                    errors.AddRange(plan.Errors);
                     calculationFinished = true;
                     RebuildRows();
-                    status = plan.Folders.All(folder => folder.Candidates == 0) ? "No folders to clean. Press Esc to exit."
-                        : "Sizes are estimates. Delete prepares the selected scope; Enter confirms its checked cleanup plan.";
+                    changed = true;
                 }
                 if (preparation is { IsCompleted: true } && preparationPath is { } finishedPath)
                 {
@@ -485,8 +504,7 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                         {
                             errors.AddRange(result.Errors);
                             errors.AddRange(result.SkippedRepositories);
-                            attemptErrors.AddRange(result.Errors);
-                            attemptErrors.AddRange(result.SkippedRepositories);
+                            changed = true;
                             if (complete)
                             {
                                 UpdateCheckedTotals(result);
@@ -495,11 +513,10 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                             if (result.Entries.Count == 0)
                             {
                                 CancelConfirmation();
-                                status = complete ? "No eligible artifacts remain in the selected scope."
-                                    : "Cleanup preparation failed. Nothing deleted.";
+                                status = complete ? "No eligible artifacts remain." : "Cleanup check failed.";
                             }
                             else if (confirming)
-                                ShowConfirmation(result);
+                                checkedPlan = result;
                         }
                     }
                     catch (OperationCanceledException) when (preparationCancellation.IsCancellationRequested) { }
@@ -509,9 +526,9 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                         if (isCurrent)
                         {
                             errors.Add(ex.Message);
-                            attemptErrors.Add(ex.Message);
                             CancelConfirmation();
-                            status = "Cleanup preparation failed. Nothing deleted.";
+                            status = "Cleanup check failed.";
+                            changed = true;
                         }
                     }
                     finally
@@ -532,10 +549,10 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                         preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
                         var token = preparationCancellation.Token;
                         preparation = Task.Run(() => cleaner.PrepareCleanup(preview, selectedPath, cancellationToken: token));
-                        status = "Preparing cleanup for the selected scope; checking current Git rules and eligible files...";
+                        changed = true;
                     }
                 }
-                Refresh();
+                Refresh(changed);
                 if (!Console.KeyAvailable)
                 {
                     Thread.Sleep(50);
@@ -551,7 +568,7 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                         break;
                     CancelConfirmation();
                 }
-                else if (rows.Count == 0)
+                else if (rows.Count == 0 || size.Height < 2)
                     continue;
                 else if (key is ConsoleKey.UpArrow or ConsoleKey.DownArrow)
                 {
@@ -582,11 +599,7 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                         continue;
 
                     confirming = true;
-                    checkedPlan = null;
-                    if (cachedPlan is not null)
-                        ShowConfirmation(cachedPlan);
-                    else if (calculating)
-                        status = "Waiting for the selected folder's estimate before preparing cleanup.";
+                    checkedPlan = cachedPlan;
                 }
                 else if (key == ConsoleKey.Enter && confirming && checkedPlan is not null
                     && !IsCalculating(rows[selected].Path))
@@ -597,9 +610,8 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                         preparedPlans.Remove(path);
 
                     confirming = false;
-                    deleting = true;
-                    status = "Deleting selected artifacts; rechecking Git ignore rules...";
-                    Refresh();
+                    status = "Deleting artifacts";
+                    Refresh(true);
                     var removed = 0;
                     var deleted = new HashSet<string>(comparer);
                     var result = cleaner.Delete(checkedPlan, onDeleted: entry =>
@@ -610,27 +622,22 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
                                 saved[row.Path] += entry.Bytes;
                         if (++removed % 128 == 0)
                         {
-                            status = $"Deleting selected artifacts: {removed} items deleted...";
-                            Refresh();
+                            status = $"Deleted {removed} items";
+                            Refresh(true);
                         }
                     });
                     files += result.Files;
                     directories += result.Directories;
                     bytes += result.BytesDeleted;
-                    deleting = false;
                     errors.AddRange(result.Errors);
-                    if (result.Errors.Count > 0)
-                        attemptErrors.Add($"ERROR: {result.Errors.Count} files couldn't be deleted");
                     UpdateCheckedTotals(checkedPlan, deleted);
                     checkedPlan = null;
                     RebuildRows();
-                    status = allRows.Any(row => row.Remaining > 0 || IsCalculating(row.Path))
-                        ? "Remaining items can be cleaned; failed or changed items are preserved and can be retried."
-                        : "Cleanup complete. Press Esc to exit.";
+                    status = result.Errors.Count > 0 ? "Cleanup finished with errors" : $"Saved {FormatSize(bytes)}";
                 }
                 else
                     continue;
-                Refresh();
+                Refresh(true);
             }
         });
     }
@@ -661,10 +668,18 @@ static CleanupResult PickFolders(ArtifactCleaner cleaner, CleanupPreview plan, C
             }
         }
     }
-    if (!calculationFinished)
-        errors.AddRange(plan.Errors);
-    return new CleanupResult(files, directories, bytes, errors.AsReadOnly());
+    errors.AddRange(plan.Errors);
+    return (new CleanupResult(files, directories, bytes, errors.AsReadOnly()), plan);
+
+    int SpinnerFrame() => (int)(animation.ElapsedMilliseconds / 100 % Spinner.Known.Line.Frames.Count);
 }
+
+static (int Width, int Height) TerminalSize() => (AnsiConsole.Profile.Width, AnsiConsole.Profile.Height);
+
+static Text Line(string value, Style? style = null) => new(value, style ?? Style.Plain) { Overflow = Overflow.Crop };
+
+static string SingleLine(string value) =>
+    string.Concat(value.Select(character => char.IsControl(character) ? ' ' : character));
 
 static string[] FolderParts(string root, string folder) => Path.GetRelativePath(root, folder)
     .Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);

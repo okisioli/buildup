@@ -11,7 +11,7 @@ internal static class Constants
         decoration: Decoration.Bold | Decoration.Invert);
     public static readonly Style ConfirmationFolder = new(foreground: new Color(255, 255, 255),
         background: new Color(255, 0, 0));
-    public static readonly Style ConfirmationDescendant = new(foreground: null, background: null);
+    public static readonly Style MarkedFolder = new(foreground: Color.Red);
     public static readonly Style CompletedFolder = new(foreground: Color.Red, background: null);
     public static readonly Style SelectedCompletedFolder = new(foreground: Color.Red, background: null,
         decoration: Decoration.Bold | Decoration.Invert);

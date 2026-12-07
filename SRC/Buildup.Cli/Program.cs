@@ -184,10 +184,9 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
         return plainPlan;
     }
 
-    const string initialStatus = "Finding Git repositories...";
-    var status = initialStatus;
+    Tuple<int, string>? progress = null;
     var size = TerminalSize();
-    return AnsiConsole.Live(BottomAlignedFrame(size.Height, [Line(status)])).AutoClear(true)
+    return AnsiConsole.Live(DiscoveryFrame(size.Height, progress)).AutoClear(true)
         .Overflow(VerticalOverflow.Crop).Start(context =>
     {
         context.Refresh();
@@ -206,12 +205,12 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
                 var detail = Path.GetRelativePath(root, folder);
                 if (detail == ".")
                     detail = new DirectoryInfo(root).Name;
-                Volatile.Write(ref status, $"Scanning {folders} folders: {SingleLine(detail)}");
+                Volatile.Write(ref progress, Tuple.Create(folders, SingleLine(detail)));
                 updateTimer.Restart();
             });
         }, discoveryToken);
 
-        var displayedStatus = initialStatus;
+        Tuple<int, string>? displayedProgress = null;
         while (!discovery.IsCompleted && !discoveryToken.IsCancellationRequested)
         {
             if (Console.KeyAvailable)
@@ -222,12 +221,12 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
             }
 
             var nextSize = TerminalSize();
-            var nextStatus = Volatile.Read(ref status);
-            if (nextSize != size || nextStatus != displayedStatus)
+            var nextProgress = Volatile.Read(ref progress);
+            if (nextSize != size || nextProgress != displayedProgress)
             {
                 size = nextSize;
-                displayedStatus = nextStatus;
-                context.UpdateTarget(BottomAlignedFrame(size.Height, [Line(displayedStatus)]));
+                displayedProgress = nextProgress;
+                context.UpdateTarget(DiscoveryFrame(size.Height, displayedProgress));
                 context.Refresh();
             }
             Thread.Sleep(50);
@@ -237,6 +236,15 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
         discoveryToken.ThrowIfCancellationRequested();
         return result;
     });
+
+    static IRenderable DiscoveryFrame(int height, Tuple<int, string>? current)
+    {
+        var heading = current is null ? "Finding Git repositories..." : $"Scanning {current.Item1} folders";
+        var title = Line(heading, Constants.ConfirmationMessage);
+        return BottomAlignedFrame(height, current is not null && height >= 3
+            ? [title, Line(current.Item2, Constants.CalculatingFolder)]
+            : [title]);
+    }
 }
 
 static List<(string Path, long Bytes, int Remaining, bool HasChildren)> CleanupFolders(CleanupPreview plan,
@@ -418,10 +426,14 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         if (height < 2)
             return new TerminalLine(Line(marks.HasMarks ? "Resize terminal (Esc clears marks)" : "Resize terminal (Esc exits)"));
 
-        // Leave a spare terminal row for the live renderer and always leave room for the selection.
+        var checking = preparation is not null && preparationCancellation?.IsCancellationRequested == false;
+        var warnings = errors.Count + plan.SkippedRepositories.Count + plan.Errors.Count;
+        var hasStatus = checking || marks.HasMarks || status.HasValue || !calculationFinished || warnings > 0;
+        // Keep space for the selected row, the status and the live renderer before adding gaps.
         var showHeader = height >= 7;
-        var footerLines = height >= 5 ? 2 : height >= 3 ? 1 : 0;
-        var capacity = height - 1 - (showHeader ? 1 : 0) - footerLines;
+        var footerLines = height >= 5 && hasStatus ? 2 : height >= 3 ? 1 : 0;
+        var showTreeGaps = height >= 8 && rows.Count > 0;
+        var capacity = height - 1 - (showHeader ? 2 : 0) - footerLines - (showTreeGaps ? 2 : 0);
         var count = Math.Min(rows.Count, capacity);
         firstVisible = Math.Clamp(firstVisible, 0, rows.Count - count);
         if (count > 0 && selected >= 0)
@@ -429,12 +441,17 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
 
         var lines = new List<IRenderable>();
         if (showHeader)
+        {
+            lines.Add(new Paragraph("Working directory: ")
+                .Append(SingleLine(plan.RootPath), Constants.FolderSize));
             lines.Add(Line("Select repositories for cleanup"));
+            if (showTreeGaps)
+                lines.Add(Line(" "));
+        }
         if (count == 0)
             lines.Add(Line("No folders to clean."));
 
         var spinner = Spinner.Known.Line.Frames[spinnerFrame] + " ";
-        var checking = preparation is not null && preparationCancellation?.IsCancellationRequested == false;
         animatedRows = checking;
         var activeRepository = checking || preparation is null ? Volatile.Read(ref workingRepository) : null;
         var activeRow = activeRepository is null ? -1
@@ -529,11 +546,12 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         }
         if (footerLines > 0)
         {
+            if (showTreeGaps)
+                lines.Add(Line(" "));
             var help = marks.HasMarks ? "Del: toggle mark | Esc: clear marks"
                 : "Up/Down: move | +/-: tree | Del: mark | Esc: exit";
             var message = new Paragraph { Overflow = Overflow.Crop };
             var messageStyle = marks.HasMarks ? Constants.ConfirmationMessage : Style.Plain;
-            var hasStatus = checking || confirmation.HasValue || status.HasValue || !calculationFinished;
             if (checking)
                 AppendCheckProgress(message, width - 1);
             else if (confirmation is { } footerConfirmation)
@@ -548,16 +566,14 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             }
             else if (!confirmation.HasValue && !calculationFinished)
                 message.Append("Estimating sizes", messageStyle);
-            var warnings = errors.Count + plan.SkippedRepositories.Count + plan.Errors.Count;
             if (warnings > 0 && !checking)
             {
-                if (hasStatus)
+                if (confirmation.HasValue || status.HasValue || !calculationFinished)
                     message.Append(" | ", messageStyle);
                 message.Append($"{warnings} warnings on exit", messageStyle);
-                hasStatus = true;
             }
             if (footerLines == 2)
-                lines.Add(hasStatus ? Line(help) : Line(" "));
+                lines.Add(Line(help));
             lines.Add(hasStatus ? message : Line(help, messageStyle));
         }
         return BottomAlignedFrame(height, lines);

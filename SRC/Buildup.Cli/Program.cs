@@ -303,6 +303,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     CancellationTokenSource? preparationCancellation = null;
     CleanupPlan[]? checkedPlans = null;
     string[] pendingRepositories = [];
+    var checkedRepositories = 0;
     string? workingRepository = null;
     var repositories = plan.RepositoryRoots.ToHashSet(comparer);
     bool IsCalculating(string folder) => plan.RepositoryRoots
@@ -390,7 +391,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         return visible;
     }
 
-    IRenderable Frame(int height, int spinnerFrame)
+    IRenderable Frame(int width, int height, int spinnerFrame)
     {
         animatedRows = false;
         if (height < 2)
@@ -418,17 +419,32 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         var activeRow = activeRepository is null ? -1
             : rows.FindLastIndex(row => IsAtOrBelow(activeRepository, row.Path));
         (string Repositories, string Size, string Action)? confirmation = null;
-        if (marks.HasMarks)
+        if (marks.HasMarks && !checking)
         {
             var included = MarkedRepositories().ToArray();
             var total = checkedPlans is not null
                 ? FormatSize(checkedPlans.Sum(cleanup => cleanup.BytesToDelete))
                 : $"~{FormatSize(included.Sum(row => row.Bytes))}";
             var action = checkedPlans is not null ? "Enter: "
-                : checking ? "Checking cleanup"
                 : !calculationFinished ? "Waiting for estimates"
                 : included.Length > 0 ? "Enter: check" : "No repositories selected";
             confirmation = ($"{included.Length} repos", total, action);
+        }
+
+        void AppendCheckProgress(Paragraph line)
+        {
+            var total = pendingRepositories.Length;
+            var done = Volatile.Read(ref checkedRepositories);
+            var countLabel = $"{done}/{total}";
+            var label = width >= countLabel.Length + 16 ? $"Checking {countLabel}" : countLabel;
+            line.Append(label);
+
+            var barWidth = Math.Clamp(width - label.Length - 3, 0, 40);
+            if (barWidth == 0)
+                return;
+            var filled = (int)((long)barWidth * done / total);
+            line.Append(" [").Append(new string('#', filled), Constants.Size)
+                .Append(new string('-', barWidth - filled), Constants.CompletedFolder).Append("]");
         }
 
         void AppendConfirmation(Paragraph line, (string Repositories, string Size, string Action) message)
@@ -466,7 +482,13 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 : calculating ? (isSelected ? Constants.SelectedCalculatingFolder : Constants.CalculatingFolder)
                 : isSelected ? Constants.SelectedFolder : Constants.FolderName;
             var sizeStyle = pendingCleanup ? Constants.Size : Constants.FolderSize;
-            var line = new Paragraph(marker, markerStyle) { Overflow = Overflow.Crop };
+            var line = new Paragraph { Overflow = Overflow.Crop };
+            if (isSelected && checking && footerLines == 0)
+            {
+                AppendCheckProgress(line);
+                line.Append(" | ");
+            }
+            line.Append(marker, markerStyle);
             if (isSelected && confirmation is { } compactConfirmation && footerLines == 0)
             {
                 AppendConfirmation(line, compactConfirmation);
@@ -489,8 +511,10 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 : "Up/Down: move | +/-: tree | Del: mark | Esc: exit";
             var message = new Paragraph { Overflow = Overflow.Crop };
             var messageStyle = marks.HasMarks ? Constants.ConfirmationMessage : Style.Plain;
-            var hasStatus = confirmation.HasValue || status.HasValue || !calculationFinished;
-            if (confirmation is { } footerConfirmation)
+            var hasStatus = checking || confirmation.HasValue || status.HasValue || !calculationFinished;
+            if (checking)
+                AppendCheckProgress(message);
+            else if (confirmation is { } footerConfirmation)
                 AppendConfirmation(message, footerConfirmation);
             if (status is { } currentStatus)
             {
@@ -503,7 +527,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             else if (!confirmation.HasValue && !calculationFinished)
                 message.Append("Estimating sizes", messageStyle);
             var warnings = errors.Count + plan.SkippedRepositories.Count + plan.Errors.Count;
-            if (warnings > 0)
+            if (warnings > 0 && !checking)
             {
                 if (hasStatus)
                     message.Append(" | ", messageStyle);
@@ -521,7 +545,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     {
         var size = TerminalSize();
         var spinnerFrame = SpinnerFrame();
-        AnsiConsole.Live(Frame(size.Height, spinnerFrame)).AutoClear(true).Overflow(VerticalOverflow.Crop).Start(context =>
+        AnsiConsole.Live(Frame(size.Width, size.Height, spinnerFrame)).AutoClear(true).Overflow(VerticalOverflow.Crop).Start(context =>
         {
             void Refresh(bool changed)
             {
@@ -532,7 +556,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
 
                 size = nextSize;
                 spinnerFrame = nextFrame;
-                context.UpdateTarget(Frame(size.Height, spinnerFrame));
+                context.UpdateTarget(Frame(size.Width, size.Height, spinnerFrame));
                 context.Refresh();
             }
 
@@ -672,13 +696,15 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                         var preview = plan;
                         preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
                         var token = preparationCancellation.Token;
+                        checkedRepositories = 0;
                         preparation = Task.Run(() => batch.Select(repository =>
                         {
                             token.ThrowIfCancellationRequested();
-                            if (repository.Cached is not null)
-                                return repository.Cached;
-                            Volatile.Write(ref workingRepository, repository.Path);
-                            return cleaner.PrepareCleanup(preview, repository.Path, cancellationToken: token);
+                            Volatile.Write(ref workingRepository, repository.Cached is null ? repository.Path : null);
+                            var result = repository.Cached
+                                ?? cleaner.PrepareCleanup(preview, repository.Path, cancellationToken: token);
+                            Interlocked.Increment(ref checkedRepositories);
+                            return result;
                         }).ToArray(), token);
                         status = null;
                     }

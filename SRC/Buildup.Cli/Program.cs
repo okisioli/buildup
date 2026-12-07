@@ -431,7 +431,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             animatedRows |= calculating || isWorking;
             var marker = calculating || isWorking ? spinner
                 : row.HasChildren && (isSelected || expanded.Contains(row.Path)) ? "> " : "  ";
-            var markerStyle = isWorking ? Constants.ConfirmationMessage
+            var markerStyle = isWorking ? Constants.CleanupSpinner
                 : calculating ? Constants.CalculatingSpinner : Style.Plain;
             var pendingCleanup = marks.FullyIncludes(row.Path);
             var nameStyle = pendingCleanup

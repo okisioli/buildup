@@ -12,6 +12,9 @@ internal sealed class CleanupMarks(StringComparer comparer)
         return false;
     }
 
+    public bool FullyIncludes(string path) =>
+        Includes(path) && !overrides.Any(mark => !mark.Value && IsWithin(mark.Key, path));
+
     public void Toggle(string path)
     {
         var include = !Includes(path);

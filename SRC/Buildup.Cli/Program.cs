@@ -428,7 +428,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 : row.HasChildren && (isSelected || expanded.Contains(row.Path)) ? "> " : "  ";
             var markerStyle = isWorking ? Constants.ConfirmationMessage
                 : calculating ? Constants.CalculatingSpinner : Style.Plain;
-            var pendingCleanup = marks.Includes(row.Path);
+            var pendingCleanup = marks.FullyIncludes(row.Path);
             var nameStyle = pendingCleanup
                 ? isSelected ? Constants.ConfirmationFolder : Constants.MarkedFolder
                 : calculating ? (isSelected ? Constants.SelectedCalculatingFolder : Constants.CalculatingFolder)

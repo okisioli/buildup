@@ -33,7 +33,7 @@ var previousTreatControlCAsInput = interactiveScreen && Console.TreatControlCAsI
 if (interactiveScreen)
     Console.TreatControlCAsInput = true;
 if (interactiveScreen)
-    Console.Write("\u001b[?1049h");
+    Console.Write("\u001b[?1049h\u001b[H");
 try
 {
     var cleaner = new ArtifactCleaner();
@@ -151,17 +151,6 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
 {
     var folders = 0;
 
-    void CheckCancellation()
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (animate && Console.KeyAvailable)
-        {
-            var input = Console.ReadKey(intercept: true);
-            if (input.Key == ConsoleKey.C && input.Modifiers.HasFlag(ConsoleModifiers.Control))
-                throw new OperationCanceledException();
-        }
-    }
-
     if (!animate)
     {
         string? lastPhase = null;
@@ -169,13 +158,13 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
         var firstDetail = true;
         var plainPlan = cleaner.Scan(root, folder =>
         {
-            CheckCancellation();
+            cancellationToken.ThrowIfCancellationRequested();
             folders++;
             if (folder != root)
                 Console.WriteLine($"Scanning ({folders} folders):\n  {FormatFolder(root, folder)}");
         }, (phase, current, total) =>
         {
-            CheckCancellation();
+            cancellationToken.ThrowIfCancellationRequested();
             firstDetail = true;
             if (phase != lastPhase)
             {
@@ -184,7 +173,7 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
             }
         }, detail =>
         {
-            CheckCancellation();
+            cancellationToken.ThrowIfCancellationRequested();
             if (!firstDetail && detailTimer.ElapsedMilliseconds < 1000)
                 return;
             Console.WriteLine($"  {detail}");
@@ -195,25 +184,58 @@ static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, C
         return plainPlan;
     }
 
-    var refreshTimer = System.Diagnostics.Stopwatch.StartNew();
-    return AnsiConsole.Live(Line("Finding Git repositories...")).AutoClear(true)
+    const string initialStatus = "Finding Git repositories...";
+    var status = initialStatus;
+    var size = TerminalSize();
+    return AnsiConsole.Live(BottomAlignedFrame(size.Height, [Line(status)])).AutoClear(true)
         .Overflow(VerticalOverflow.Crop).Start(context =>
     {
         context.Refresh();
-        return cleaner.Prepare(root, folder =>
+        using var discoveryCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var discoveryToken = discoveryCancellation.Token;
+        var discovery = Task.Run(() =>
         {
-            CheckCancellation();
-            folders++;
-            if (refreshTimer.ElapsedMilliseconds < 100)
-                return;
+            var updateTimer = System.Diagnostics.Stopwatch.StartNew();
+            return cleaner.Prepare(root, folder =>
+            {
+                discoveryToken.ThrowIfCancellationRequested();
+                folders++;
+                if (updateTimer.ElapsedMilliseconds < 100)
+                    return;
 
-            var detail = Path.GetRelativePath(root, folder);
-            if (detail == ".")
-                detail = new DirectoryInfo(root).Name;
-            context.UpdateTarget(Line($"Scanning {folders} folders: {SingleLine(detail)}"));
-            context.Refresh();
-            refreshTimer.Restart();
-        });
+                var detail = Path.GetRelativePath(root, folder);
+                if (detail == ".")
+                    detail = new DirectoryInfo(root).Name;
+                Volatile.Write(ref status, $"Scanning {folders} folders: {SingleLine(detail)}");
+                updateTimer.Restart();
+            });
+        }, discoveryToken);
+
+        var displayedStatus = initialStatus;
+        while (!discovery.IsCompleted && !discoveryToken.IsCancellationRequested)
+        {
+            if (Console.KeyAvailable)
+            {
+                var input = Console.ReadKey(intercept: true);
+                if (input.Key == ConsoleKey.C && input.Modifiers.HasFlag(ConsoleModifiers.Control))
+                    discoveryCancellation.Cancel();
+            }
+
+            var nextSize = TerminalSize();
+            var nextStatus = Volatile.Read(ref status);
+            if (nextSize != size || nextStatus != displayedStatus)
+            {
+                size = nextSize;
+                displayedStatus = nextStatus;
+                context.UpdateTarget(BottomAlignedFrame(size.Height, [Line(displayedStatus)]));
+                context.Refresh();
+            }
+            Thread.Sleep(50);
+        }
+
+        var result = discovery.GetAwaiter().GetResult();
+        discoveryToken.ThrowIfCancellationRequested();
+        return result;
     });
 }
 
@@ -339,7 +361,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     {
         var row = rows[index];
         // Keep branches navigable so their saved descendants can still be inspected.
-        return row.HasChildren || row.Remaining > 0 || IsCalculating(row.Path);
+        return row.HasChildren || row.Remaining > 0 || (!calculationFinished && IsCalculating(row.Path));
     }
 
     void UpdateCheckedTotals(CleanupPlan cleanup, HashSet<string>? deleted = null)
@@ -431,15 +453,15 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             confirmation = ($"{included.Length} repos", total, action);
         }
 
-        void AppendCheckProgress(Paragraph line)
+        void AppendCheckProgress(Paragraph line, int availableWidth)
         {
             var total = pendingRepositories.Length;
             var done = Volatile.Read(ref checkedRepositories);
             var countLabel = $"{done}/{total}";
-            var label = width >= countLabel.Length + 16 ? $"Checking {countLabel}" : countLabel;
+            var label = availableWidth >= countLabel.Length + 16 ? $"Checking {countLabel}" : countLabel;
             line.Append(label);
 
-            var barWidth = Math.Clamp(width - label.Length - 3, 0, 40);
+            var barWidth = Math.Clamp(availableWidth - label.Length - 3, 0, 40);
             if (barWidth == 0)
                 return;
             var filled = (int)((long)barWidth * done / total);
@@ -483,12 +505,12 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 : isSelected ? Constants.SelectedFolder : Constants.FolderName;
             var sizeStyle = pendingCleanup ? Constants.Size : Constants.FolderSize;
             var line = new Paragraph { Overflow = Overflow.Crop };
+            line.Append(marker, markerStyle);
             if (isSelected && checking && footerLines == 0)
             {
-                AppendCheckProgress(line);
+                AppendCheckProgress(line, width - marker.Length);
                 line.Append(" | ");
             }
-            line.Append(marker, markerStyle);
             if (isSelected && confirmation is { } compactConfirmation && footerLines == 0)
             {
                 AppendConfirmation(line, compactConfirmation);
@@ -513,7 +535,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             var messageStyle = marks.HasMarks ? Constants.ConfirmationMessage : Style.Plain;
             var hasStatus = checking || confirmation.HasValue || status.HasValue || !calculationFinished;
             if (checking)
-                AppendCheckProgress(message);
+                AppendCheckProgress(message, width);
             else if (confirmation is { } footerConfirmation)
                 AppendConfirmation(message, footerConfirmation);
             if (status is { } currentStatus)
@@ -534,11 +556,11 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 message.Append($"{warnings} warnings on exit", messageStyle);
                 hasStatus = true;
             }
+            if (footerLines == 2)
+                lines.Add(hasStatus ? Line(help) : Line(" "));
             lines.Add(hasStatus ? message : Line(help, messageStyle));
-            if (footerLines == 2 && hasStatus)
-                lines.Add(Line(help));
         }
-        return new Rows(lines);
+        return BottomAlignedFrame(height, lines);
     }
 
     try
@@ -808,6 +830,16 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
 }
 
 static (int Width, int Height) TerminalSize() => (AnsiConsole.Profile.Width, AnsiConsole.Profile.Height);
+
+static IRenderable BottomAlignedFrame(int height, IReadOnlyList<IRenderable> lines)
+{
+    var spareRows = height > 1 ? 1 : 0;
+    var padding = Math.Max(0, height - lines.Count - spareRows);
+    var blank = Line(" ");
+    // Include the spare row in the frame so any height reduction resets Spectre's live shape.
+    return new Rows(Enumerable.Repeat<IRenderable>(blank, padding).Concat(lines)
+        .Concat(Enumerable.Repeat<IRenderable>(blank, spareRows)));
+}
 
 static Text Line(string value, Style? style = null) => new(value, style ?? Style.Plain) { Overflow = Overflow.Crop };
 

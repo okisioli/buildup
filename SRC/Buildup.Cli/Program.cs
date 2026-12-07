@@ -417,7 +417,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     {
         animatedRows = false;
         if (height < 2)
-            return Line(marks.HasMarks ? "Resize terminal (Esc clears marks)" : "Resize terminal (Esc exits)");
+            return new TerminalLine(Line(marks.HasMarks ? "Resize terminal (Esc clears marks)" : "Resize terminal (Esc exits)"));
 
         // Leave a spare terminal row for the live renderer and always leave room for the selection.
         var showHeader = height >= 7;
@@ -508,7 +508,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             line.Append(marker, markerStyle);
             if (isSelected && checking && footerLines == 0)
             {
-                AppendCheckProgress(line, width - marker.Length);
+                AppendCheckProgress(line, width - marker.Length - 1);
                 line.Append(" | ");
             }
             if (isSelected && confirmation is { } compactConfirmation && footerLines == 0)
@@ -535,7 +535,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             var messageStyle = marks.HasMarks ? Constants.ConfirmationMessage : Style.Plain;
             var hasStatus = checking || confirmation.HasValue || status.HasValue || !calculationFinished;
             if (checking)
-                AppendCheckProgress(message, width);
+                AppendCheckProgress(message, width - 1);
             else if (confirmation is { } footerConfirmation)
                 AppendConfirmation(message, footerConfirmation);
             if (status is { } currentStatus)
@@ -837,7 +837,8 @@ static IRenderable BottomAlignedFrame(int height, IReadOnlyList<IRenderable> lin
     var padding = Math.Max(0, height - lines.Count - spareRows);
     var blank = Line(" ");
     // Include the spare row in the frame so any height reduction resets Spectre's live shape.
-    return new Rows(Enumerable.Repeat<IRenderable>(blank, padding).Concat(lines)
+    return new Rows(Enumerable.Repeat<IRenderable>(blank, padding)
+        .Concat(lines.Select(line => new TerminalLine(line)))
         .Concat(Enumerable.Repeat<IRenderable>(blank, spareRows)));
 }
 

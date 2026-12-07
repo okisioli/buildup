@@ -12,8 +12,8 @@ internal static class Constants
     public static readonly Style ConfirmationFolder = new(foreground: new Color(255, 255, 255),
         background: new Color(255, 0, 0));
     public static readonly Style MarkedFolder = new(foreground: Color.Red);
-    public static readonly Style CompletedFolder = new(foreground: Color.Red, background: null);
-    public static readonly Style SelectedCompletedFolder = new(foreground: Color.Red, background: null,
+    public static readonly Style CompletedFolder = new(foreground: Color.Grey);
+    public static readonly Style SelectedCompletedFolder = new(foreground: Color.Grey,
         decoration: Decoration.Bold | Decoration.Invert);
     public static readonly Style FolderSize = new(foreground: Color.Yellow, background: null,
         decoration: Decoration.Bold);

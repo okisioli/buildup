@@ -334,6 +334,13 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         allRows.Where(row => repositories.Contains(row.Path) && marks.Includes(row.Path)
             && (row.Remaining > 0 || !completed.Contains(row.Path)));
 
+    bool CanSelect(int index)
+    {
+        var row = rows[index];
+        // Keep branches navigable so their saved descendants can still be inspected.
+        return row.HasChildren || row.Remaining > 0 || IsCalculating(row.Path);
+    }
+
     void UpdateCheckedTotals(CleanupPlan cleanup, HashSet<string>? deleted = null)
     {
         foreach (var repository in cleanup.RepositoryRoots)
@@ -346,13 +353,23 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
 
     void RebuildRows()
     {
-        var selectedPath = rows.Count > 0 ? rows[selected].Path : null;
+        var selectedPath = selected >= 0 && rows.Count > 0 ? rows[selected].Path : null;
         allRows = CleanupFolders(plan, revised,
             plan.RepositoryRoots.Where(repository => !completed.Contains(repository)));
         rows = VisibleRows();
         var newSelection = selectedPath is null ? -1
             : rows.FindIndex(row => comparer.Equals(row.Path, selectedPath));
-        selected = newSelection >= 0 ? newSelection : Math.Clamp(selected, 0, Math.Max(0, rows.Count - 1));
+        var preferred = newSelection >= 0 ? newSelection : Math.Clamp(selected, 0, Math.Max(0, rows.Count - 1));
+        selected = -1;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var candidate = (preferred + i) % rows.Count;
+            if (CanSelect(candidate))
+            {
+                selected = candidate;
+                break;
+            }
+        }
         marks.Retain(allRows.Select(row => row.Path));
         foreach (var row in allRows)
             saved.TryAdd(row.Path, 0);
@@ -385,7 +402,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         var capacity = height - 1 - (showHeader ? 1 : 0) - footerLines;
         var count = Math.Min(rows.Count, capacity);
         firstVisible = Math.Clamp(firstVisible, 0, rows.Count - count);
-        if (count > 0)
+        if (count > 0 && selected >= 0)
             firstVisible = Math.Clamp(firstVisible, Math.Max(0, selected - count + 1), selected);
 
         var lines = new List<IRenderable>();
@@ -433,16 +450,20 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             var isSelected = i == selected;
             var calculating = IsCalculating(row.Path);
             var isWorking = i == activeRow;
+            var isCompleted = !calculating && row.Remaining == 0;
             animatedRows |= calculating || isWorking;
             var marker = calculating || isWorking ? spinner
-                : row.HasChildren && (isSelected || expanded.Contains(row.Path)) ? "> " : "  ";
+                : row.HasChildren && (isSelected || expanded.Contains(row.Path)) ? "> "
+                : isCompleted ? (AnsiConsole.Profile.Capabilities.Unicode ? "× " : "x ") : "  ";
             var markerStyle = isWorking ? Constants.CleanupSpinner
-                : calculating ? Constants.CalculatingSpinner : Style.Plain;
+                : calculating ? Constants.CalculatingSpinner
+                : isCompleted ? Constants.CompletedFolder : Style.Plain;
             var pendingCleanup = marks.FullyIncludes(row.Path);
-            var nameStyle = pendingCleanup
+            var nameStyle = isCompleted
+                ? (isSelected ? Constants.SelectedCompletedFolder : Constants.CompletedFolder)
+                : pendingCleanup
                 ? isSelected ? Constants.ConfirmationFolder : Constants.MarkedFolder
                 : calculating ? (isSelected ? Constants.SelectedCalculatingFolder : Constants.CalculatingFolder)
-                : row.Remaining == 0 ? (isSelected ? Constants.SelectedCompletedFolder : Constants.CompletedFolder)
                 : isSelected ? Constants.SelectedFolder : Constants.FolderName;
             var sizeStyle = pendingCleanup ? Constants.Size : Constants.FolderSize;
             var line = new Paragraph(marker, markerStyle) { Overflow = Overflow.Crop };
@@ -452,8 +473,8 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 line.Append(" | ", Constants.ConfirmationMessage);
             }
             line.Append(SingleLine(label), nameStyle).Append("  ");
-            if (row.Remaining == 0 && !calculating)
-                line.Append($"{FormatSize(saved.GetValueOrDefault(row.Path))} saved", Constants.Size);
+            if (isCompleted)
+                line.Append($"{FormatSize(saved.GetValueOrDefault(row.Path))} saved", Constants.CompletedFolder);
             else
             {
                 line.Append(FormatSize(row.Bytes), sizeStyle);
@@ -599,12 +620,23 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                     CancelConfirmation();
                     status = null;
                 }
-                else if (rows.Count == 0 || size.Height < 2)
-                    continue;
                 else if (key is ConsoleKey.UpArrow or ConsoleKey.DownArrow)
                 {
-                    selected = (selected + (key == ConsoleKey.UpArrow ? rows.Count - 1 : 1)) % rows.Count;
+                    if (rows.Count == 0 || size.Height < 2)
+                        continue;
+                    var step = key == ConsoleKey.UpArrow ? rows.Count - 1 : 1;
+                    var candidate = selected >= 0 ? (selected + step) % rows.Count : 0;
+                    for (var i = 0; i < rows.Count; i++, candidate = (candidate + step) % rows.Count)
+                    {
+                        if (CanSelect(candidate))
+                        {
+                            selected = candidate;
+                            break;
+                        }
+                    }
                 }
+                else if (selected < 0 || size.Height < 2)
+                    continue;
                 else if (key is ConsoleKey.RightArrow or ConsoleKey.LeftArrow || input.KeyChar is '+' or '-')
                 {
                     var row = rows[selected];

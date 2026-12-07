@@ -334,6 +334,9 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     CleanupPlan[]? checkedPlans = null;
     string[] pendingRepositories = [];
     var checkedRepositories = 0;
+    var deleting = false;
+    long deletionFileTotal = 0;
+    long deletionFilesProcessed = 0;
     string? workingRepository = null;
     var repositories = plan.RepositoryRoots.ToHashSet(comparer);
     bool IsCalculating(string folder) => plan.RepositoryRoots
@@ -420,15 +423,48 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         return visible;
     }
 
+    bool Navigate(ConsoleKeyInfo input, int height)
+    {
+        if (selected < 0 || height < 2)
+            return false;
+
+        if (input.Key is ConsoleKey.UpArrow or ConsoleKey.DownArrow)
+        {
+            var step = input.Key == ConsoleKey.UpArrow ? rows.Count - 1 : 1;
+            var candidate = (selected + step) % rows.Count;
+            while (candidate != selected && !CanSelect(candidate))
+                candidate = (candidate + step) % rows.Count;
+            selected = candidate;
+            return true;
+        }
+
+        if (input.Key is not (ConsoleKey.LeftArrow or ConsoleKey.RightArrow) && input.KeyChar is not ('+' or '-'))
+            return false;
+
+        var row = rows[selected];
+        if (input.Key == ConsoleKey.RightArrow || input.KeyChar == '+')
+        {
+            if (row.HasChildren)
+                expanded.Add(row.Path);
+        }
+        else if (!expanded.Remove(row.Path) && Path.GetDirectoryName(row.Path) is { } parent && expanded.Remove(parent))
+            selected = rows.FindIndex(candidate => comparer.Equals(candidate.Path, parent));
+
+        rows = VisibleRows();
+        return true;
+    }
+
     IRenderable Frame(int width, int height, int spinnerFrame)
     {
         animatedRows = false;
         if (height < 2)
-            return new TerminalLine(Line(marks.HasMarks ? "Resize terminal (Esc clears marks)" : "Resize terminal (Esc exits)"));
+            return new TerminalLine(Line(deleting ? "Deleting artifacts"
+                : marks.HasMarks ? "Resize terminal (Esc clears marks)" : "Resize terminal (Esc exits)"));
 
         var checking = preparation is not null && preparationCancellation?.IsCancellationRequested == false;
         var warnings = errors.Count + plan.SkippedRepositories.Count + plan.Errors.Count;
-        var hasStatus = checking || marks.HasMarks || status.HasValue || !calculationFinished || warnings > 0;
+        var hasProgress = checking || deleting;
+        var hasStatus = hasProgress || marks.HasMarks || status.HasValue || !calculationFinished || warnings > 0;
         // Keep space for the selected row, the status and the live renderer before adding gaps.
         var showHeader = height >= 7;
         var footerLines = height >= 5 && hasStatus ? 2 : height >= 3 ? 1 : 0;
@@ -452,7 +488,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             lines.Add(Line("No folders to clean."));
 
         var spinner = Spinner.Known.Line.Frames[spinnerFrame] + " ";
-        animatedRows = checking;
+        animatedRows = hasProgress;
         var activeRepository = checking || preparation is null ? Volatile.Read(ref workingRepository) : null;
         var activeRow = activeRepository is null ? -1
             : rows.FindLastIndex(row => IsAtOrBelow(activeRepository, row.Path));
@@ -469,20 +505,14 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             confirmation = ($"{included.Length} repos", total, action);
         }
 
-        void AppendCheckProgress(Paragraph line, int availableWidth)
+        void AppendBatchProgress(Paragraph line, int availableWidth)
         {
-            var total = pendingRepositories.Length;
-            var done = Volatile.Read(ref checkedRepositories);
-            var countLabel = $"{done}/{total}";
-            var label = availableWidth >= countLabel.Length + 16 ? $"Checking {countLabel}" : countLabel;
-            line.Append(label);
-
-            var barWidth = Math.Clamp(availableWidth - label.Length - 3, 0, 40);
-            if (barWidth == 0)
-                return;
-            var filled = (int)((long)barWidth * done / total);
-            line.Append(" [").Append(new string('#', filled), Constants.Size)
-                .Append(new string('-', barWidth - filled), Constants.CompletedFolder).Append("]");
+            if (deleting)
+                AppendProgressBar(line, "Deleting", Interlocked.Read(ref deletionFilesProcessed),
+                    deletionFileTotal, availableWidth);
+            else
+                AppendProgressBar(line, "Checking", Volatile.Read(ref checkedRepositories),
+                    pendingRepositories.Length, availableWidth);
         }
 
         void AppendConfirmation(Paragraph line, (string Repositories, string Size, string Action) message)
@@ -522,9 +552,9 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             var sizeStyle = pendingCleanup ? Constants.Size : Constants.FolderSize;
             var line = new Paragraph { Overflow = Overflow.Crop };
             line.Append(marker, markerStyle);
-            if (isSelected && checking && footerLines == 0)
+            if (isSelected && hasProgress && footerLines == 0)
             {
-                AppendCheckProgress(line, width - marker.Length - 1);
+                AppendBatchProgress(line, width - marker.Length - 1);
                 line.Append(" | ");
             }
             if (isSelected && confirmation is { } compactConfirmation && footerLines == 0)
@@ -548,12 +578,13 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         {
             if (showTreeGaps)
                 lines.Add(Line(" "));
-            var help = marks.HasMarks ? "Del: toggle mark | Esc: clear marks"
+            var help = deleting ? "Up/Down: move | +/-: tree | Esc: exit after cleanup"
+                : marks.HasMarks ? "Del: toggle mark | Esc: clear marks"
                 : "Up/Down: move | +/-: tree | Del: mark | Esc: exit";
             var message = new Paragraph { Overflow = Overflow.Crop };
             var messageStyle = marks.HasMarks ? Constants.ConfirmationMessage : Style.Plain;
-            if (checking)
-                AppendCheckProgress(message, width - 1);
+            if (hasProgress)
+                AppendBatchProgress(message, width - 1);
             else if (confirmation is { } footerConfirmation)
                 AppendConfirmation(message, footerConfirmation);
             if (status is { } currentStatus)
@@ -566,14 +597,17 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             }
             else if (!confirmation.HasValue && !calculationFinished)
                 message.Append("Estimating sizes", messageStyle);
-            if (warnings > 0 && !checking)
+            var warningNotice = warnings == 1 ? "1 warning on exit" : $"{warnings} warnings on exit";
+            if (warnings > 0 && !hasProgress)
             {
                 if (confirmation.HasValue || status.HasValue || !calculationFinished)
                     message.Append(" | ", messageStyle);
-                message.Append($"{warnings} warnings on exit", messageStyle);
+                message.Append(warningNotice, Constants.SkippedDetail);
             }
             if (footerLines == 2)
-                lines.Add(Line(help));
+                lines.Add(deleting && warnings > 0
+                    ? new Paragraph(warningNotice, Constants.SkippedDetail).Append(" | ").Append(help)
+                    : Line(help));
             lines.Add(hasStatus ? message : Line(help, messageStyle));
         }
         return BottomAlignedFrame(height, lines);
@@ -672,7 +706,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 }
                 var input = Console.ReadKey(intercept: true);
                 var key = input.Key;
-                if (key == ConsoleKey.C && input.Modifiers.HasFlag(ConsoleModifiers.Control))
+                if (IsControlC(input))
                     break;
                 if (key == ConsoleKey.Escape)
                 {
@@ -682,37 +716,13 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                     CancelConfirmation();
                     status = null;
                 }
-                else if (key is ConsoleKey.UpArrow or ConsoleKey.DownArrow)
+                else if (Navigate(input, size.Height))
                 {
-                    if (rows.Count == 0 || size.Height < 2)
-                        continue;
-                    var step = key == ConsoleKey.UpArrow ? rows.Count - 1 : 1;
-                    var candidate = selected >= 0 ? (selected + step) % rows.Count : 0;
-                    for (var i = 0; i < rows.Count; i++, candidate = (candidate + step) % rows.Count)
-                    {
-                        if (CanSelect(candidate))
-                        {
-                            selected = candidate;
-                            break;
-                        }
-                    }
+                    Refresh(true);
+                    continue;
                 }
                 else if (selected < 0 || size.Height < 2)
                     continue;
-                else if (key is ConsoleKey.RightArrow or ConsoleKey.LeftArrow || input.KeyChar is '+' or '-')
-                {
-                    var row = rows[selected];
-                    if (key == ConsoleKey.RightArrow || input.KeyChar == '+')
-                    {
-                        if (row.HasChildren)
-                            expanded.Add(row.Path);
-                    }
-                    else if (!expanded.Remove(row.Path) && Path.GetDirectoryName(row.Path) is { } parent
-                        && expanded.Remove(parent))
-                        selected = rows.FindIndex(candidate => comparer.Equals(candidate.Path, parent));
-
-                    rows = VisibleRows();
-                }
                 else if (key == ConsoleKey.Delete)
                 {
                     var row = rows[selected];
@@ -748,44 +758,61 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                     }
                     else
                     {
-                        var batch = checkedPlans;
+                        var batch = checkedPlans.Select((cleanup, index) =>
+                            (Plan: cleanup, Repository: pendingRepositories[index],
+                                Files: cleanup.Entries.Count(entry => !entry.IsDirectory)))
+                            .Where(item => item.Plan.Entries.Count > 0).ToArray();
                         checkedPlans = null;
                         marks.Clear();
                         foreach (var repository in pendingRepositories)
                             preparedPlans.Remove(repository);
 
-                        status = ("Deleting artifacts", null);
-                        var removed = 0;
+                        status = null;
+                        deleting = true;
+                        deletionFileTotal = batch.Sum(item => (long)item.Files);
+                        Interlocked.Exchange(ref deletionFilesProcessed, 0);
+                        long filesThroughRepository = 0;
                         var previousErrors = errors.Count;
-                        for (var i = 0; i < batch.Length; i++)
+                        var exitAfterCleanup = false;
+                        foreach (var item in batch)
                         {
-                            var cleanup = batch[i];
-                            if (cleanup.Entries.Count == 0)
-                                continue;
-                            workingRepository = pendingRepositories[i];
+                            workingRepository = item.Repository;
                             Refresh(true);
 
                             var deletedEntries = new List<CleanupEntry>();
-                            var progress = 0;
-                            var displayedProgress = 0;
-                            var deletion = Task.Run(() => cleaner.Delete(cleanup, onDeleted: entry =>
+                            var displayedProgress = filesThroughRepository;
+                            var deletion = Task.Run(() => cleaner.Delete(item.Plan, onRemoving: null,
+                                onDeleted: deletedEntries.Add,
+                                onFileProcessed: () => Interlocked.Increment(ref deletionFilesProcessed)));
+                            CleanupResult result;
+                            try
                             {
-                                deletedEntries.Add(entry);
-                                Volatile.Write(ref progress, deletedEntries.Count);
-                            }));
-                            while (!deletion.IsCompleted)
-                            {
-                                var count = Volatile.Read(ref progress);
-                                var changedProgress = count - displayedProgress >= 128;
-                                if (changedProgress)
+                                do
                                 {
+                                    var navigated = false;
+                                    while (Console.KeyAvailable)
+                                    {
+                                        var cleanupInput = Console.ReadKey(intercept: true);
+                                        if (cleanupInput.Key == ConsoleKey.Escape || IsControlC(cleanupInput))
+                                            exitAfterCleanup = true;
+                                        else
+                                            navigated |= Navigate(cleanupInput, size.Height);
+                                    }
+                                    var count = Interlocked.Read(ref deletionFilesProcessed);
+                                    Refresh(navigated || count != displayedProgress);
                                     displayedProgress = count;
-                                    status = ($"Deleted {removed + count} items", null);
-                                }
-                                Refresh(changedProgress);
-                                Thread.Sleep(50);
+                                    if (!deletion.IsCompleted)
+                                        Thread.Sleep(50);
+                                } while (!deletion.IsCompleted || Console.KeyAvailable);
                             }
-                            var result = deletion.GetAwaiter().GetResult();
+                            finally
+                            {
+                                // Keep the worker inside the live session if input or rendering fails.
+                                result = deletion.GetAwaiter().GetResult();
+                            }
+                            // A repository-level failure settles any files it could not check.
+                            filesThroughRepository += item.Files;
+                            Interlocked.Exchange(ref deletionFilesProcessed, filesThroughRepository);
                             var deleted = new HashSet<string>(comparer);
                             foreach (var entry in deletedEntries)
                             {
@@ -794,16 +821,18 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                                     if (saved.TryGetValue(path, out var previous))
                                         saved[path] = previous + entry.Bytes;
                             }
-                            removed += deleted.Count;
                             files += result.Files;
                             directories += result.Directories;
                             bytes += result.BytesDeleted;
                             errors.AddRange(result.Errors);
-                            UpdateCheckedTotals(cleanup, deleted);
+                            UpdateCheckedTotals(item.Plan, deleted);
+                            RebuildRows();
                         }
                         workingRepository = null;
-                        RebuildRows();
+                        deleting = false;
                         status = errors.Count > previousErrors ? ("Cleanup finished with errors", null) : ("Saved", bytes);
+                        if (exitAfterCleanup)
+                            break;
                     }
                 }
                 else
@@ -846,6 +875,24 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
 }
 
 static (int Width, int Height) TerminalSize() => (AnsiConsole.Profile.Width, AnsiConsole.Profile.Height);
+
+static bool IsControlC(ConsoleKeyInfo input) =>
+    input.Key == ConsoleKey.C && input.Modifiers.HasFlag(ConsoleModifiers.Control);
+
+static void AppendProgressBar(Paragraph line, string operation, long done, long total, int availableWidth)
+{
+    var countLabel = $"{done}/{total}";
+    var label = availableWidth >= countLabel.Length + operation.Length + 8
+        ? $"{operation} {countLabel}" : countLabel;
+    line.Append(label);
+
+    var barWidth = Math.Clamp(availableWidth - label.Length - 3, 0, 40);
+    if (barWidth == 0)
+        return;
+    var filled = total == 0 ? 0 : (int)(barWidth * (done / (double)total));
+    line.Append(" [").Append(new string('#', filled), Constants.Size)
+        .Append(new string('-', barWidth - filled), Constants.CompletedFolder).Append("]");
+}
 
 static IRenderable BottomAlignedFrame(int height, IReadOnlyList<IRenderable> lines)
 {

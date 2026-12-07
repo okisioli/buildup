@@ -190,7 +190,13 @@ public sealed partial class ArtifactCleaner
     }
 
     public CleanupResult Delete(CleanupPlan plan, Action<string>? onRemoving = null,
-        Action<CleanupEntry>? onDeleted = null)
+        Action<CleanupEntry>? onDeleted = null) =>
+        Delete(plan, onRemoving, onDeleted, onFileProcessed: null);
+
+    /// <summary>Deletes eligible entries and reports each file after its deletion checks or attempt.</summary>
+    /// <remarks>A processed file may have been deleted, skipped, or reported as an error.</remarks>
+    public CleanupResult Delete(CleanupPlan plan, Action<string>? onRemoving, Action<CleanupEntry>? onDeleted,
+        Action? onFileProcessed)
     {
         var errors = new List<string>();
         var files = 0;
@@ -241,6 +247,11 @@ public sealed partial class ArtifactCleaner
                     catch (Exception ex) when (IsFileSystemError(ex))
                     {
                         errors.Add($"{entry.Path}: {ex.Message}");
+                    }
+                    finally
+                    {
+                        if (!entry.IsDirectory)
+                            onFileProcessed?.Invoke();
                     }
                 }
             }

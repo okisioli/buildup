@@ -360,8 +360,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     bool CanSelect(int index)
     {
         var row = rows[index];
-        // Keep branches navigable so their saved descendants can still be inspected.
-        return row.HasChildren || row.Remaining > 0 || (!calculationFinished && IsCalculating(row.Path));
+        return row.Remaining > 0 || (!calculationFinished && IsCalculating(row.Path));
     }
 
     void UpdateCheckedTotals(CleanupPlan cleanup, HashSet<string>? deleted = null)
@@ -498,7 +497,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 : isCompleted ? Constants.CompletedFolder : Style.Plain;
             var pendingCleanup = marks.FullyIncludes(row.Path);
             var nameStyle = isCompleted
-                ? (isSelected ? Constants.SelectedCompletedFolder : Constants.CompletedFolder)
+                ? Constants.CompletedFolder
                 : pendingCleanup
                 ? isSelected ? Constants.ConfirmationFolder : Constants.MarkedFolder
                 : calculating ? (isSelected ? Constants.SelectedCalculatingFolder : Constants.CalculatingFolder)
@@ -518,7 +517,8 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             }
             line.Append(SingleLine(label), nameStyle).Append("  ");
             if (isCompleted)
-                line.Append($"{FormatSize(saved.GetValueOrDefault(row.Path))} saved", Constants.CompletedFolder);
+                line.Append(FormatSize(saved.GetValueOrDefault(row.Path)), Constants.Size)
+                    .Append(" saved", Constants.CompletedFolder);
             else
             {
                 line.Append(FormatSize(row.Bytes), sizeStyle);

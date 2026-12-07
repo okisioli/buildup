@@ -321,7 +321,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     long bytes = 0;
     var selected = 0;
     var firstVisible = 0;
-    var status = "";
+    (string Text, long? Size)? status = null;
     var animatedRows = false;
 
     void CancelConfirmation()
@@ -390,10 +390,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
 
         var lines = new List<IRenderable>();
         if (showHeader)
-        {
-            var range = count == 0 ? "0" : $"{firstVisible + 1}-{firstVisible + count}/{rows.Count}";
-            lines.Add(Line($"Folders {range} | Saved {FormatSize(bytes)}"));
-        }
+            lines.Add(Line("Select repositories for cleanup"));
         if (count == 0)
             lines.Add(Line("No folders to clean."));
 
@@ -403,7 +400,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         var activeRepository = checking || preparation is null ? Volatile.Read(ref workingRepository) : null;
         var activeRow = activeRepository is null ? -1
             : rows.FindLastIndex(row => IsAtOrBelow(activeRepository, row.Path));
-        var confirmation = "";
+        (string Prefix, string Size, string Action)? confirmation = null;
         if (marks.HasMarks)
         {
             var included = MarkedRepositories().ToArray();
@@ -414,8 +411,16 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 : checking ? "Checking cleanup"
                 : !calculationFinished ? "Waiting for estimates"
                 : included.Length > 0 ? "Enter: check" : "No repositories selected";
-            confirmation = $"Marked {included.Length} repos | {total} | {action}";
+            confirmation = ($"Marked {included.Length} repos | ", total, $" | {action}");
         }
+
+        void AppendConfirmation(Paragraph line, (string Prefix, string Size, string Action) message)
+        {
+            line.Append(message.Prefix, Constants.ConfirmationMessage)
+                .Append(message.Size, Constants.Size)
+                .Append(message.Action, Constants.ConfirmationMessage);
+        }
+
         for (var i = firstVisible; i < firstVisible + count; i++)
         {
             var row = rows[i];
@@ -434,18 +439,21 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 : calculating ? (isSelected ? Constants.SelectedCalculatingFolder : Constants.CalculatingFolder)
                 : row.Remaining == 0 ? (isSelected ? Constants.SelectedCompletedFolder : Constants.CompletedFolder)
                 : isSelected ? Constants.SelectedFolder : Constants.FolderName;
-            var sizeStyle = pendingCleanup ? Constants.ConfirmationSize : Constants.FolderSize;
+            var sizeStyle = pendingCleanup ? Constants.Size : Constants.FolderSize;
             var line = new Paragraph(marker, markerStyle) { Overflow = Overflow.Crop };
-            if (isSelected && confirmation.Length > 0 && footerLines == 0)
-                line.Append(confirmation + " | ", Constants.ConfirmationMessage);
+            if (isSelected && confirmation is { } compactConfirmation && footerLines == 0)
+            {
+                AppendConfirmation(line, compactConfirmation);
+                line.Append(" | ", Constants.ConfirmationMessage);
+            }
             line.Append(SingleLine(label), nameStyle).Append("  ");
             if (row.Remaining == 0 && !calculating)
-                line.Append($"{FormatSize(saved.GetValueOrDefault(row.Path))} saved", Constants.SavedSize);
+                line.Append($"{FormatSize(saved.GetValueOrDefault(row.Path))} saved", Constants.Size);
             else
             {
                 line.Append(FormatSize(row.Bytes), sizeStyle);
                 if (saved.GetValueOrDefault(row.Path) > 0)
-                    line.Append("  ").Append($"{FormatSize(saved[row.Path])} saved", Constants.SavedSize);
+                    line.Append("  ").Append($"{FormatSize(saved[row.Path])} saved", Constants.Size);
             }
             lines.Add(line);
         }
@@ -453,16 +461,31 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         {
             var help = marks.HasMarks ? "Del: toggle mark | Esc: clear marks"
                 : "Up/Down: move | +/-: tree | Del: mark | Esc: exit";
-            var message = confirmation;
-            if (status.Length > 0)
-                message = message.Length > 0 ? $"{message} | {status}" : status;
-            if (message.Length == 0 && !calculationFinished)
-                message = "Estimating sizes";
+            var message = new Paragraph { Overflow = Overflow.Crop };
+            var messageStyle = marks.HasMarks ? Constants.ConfirmationMessage : Style.Plain;
+            var hasStatus = confirmation.HasValue || status.HasValue || !calculationFinished;
+            if (confirmation is { } footerConfirmation)
+                AppendConfirmation(message, footerConfirmation);
+            if (status is { } currentStatus)
+            {
+                if (confirmation.HasValue)
+                    message.Append(" | ", messageStyle);
+                message.Append(currentStatus.Text, messageStyle);
+                if (currentStatus.Size is long size)
+                    message.Append(" ").Append(FormatSize(size), Constants.Size);
+            }
+            else if (!confirmation.HasValue && !calculationFinished)
+                message.Append("Estimating sizes", messageStyle);
             var warnings = errors.Count + plan.SkippedRepositories.Count + plan.Errors.Count;
             if (warnings > 0)
-                message = message.Length > 0 ? $"{message} | {warnings} warnings on exit" : $"{warnings} warnings on exit";
-            lines.Add(Line(message.Length > 0 ? message : help, marks.HasMarks ? Constants.ConfirmationMessage : Style.Plain));
-            if (footerLines == 2 && message.Length > 0)
+            {
+                if (hasStatus)
+                    message.Append(" | ", messageStyle);
+                message.Append($"{warnings} warnings on exit", messageStyle);
+                hasStatus = true;
+            }
+            lines.Add(hasStatus ? message : Line(help, messageStyle));
+            if (footerLines == 2 && hasStatus)
                 lines.Add(Line(help));
         }
         return new Rows(lines);
@@ -529,8 +552,8 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                             else
                             {
                                 marks.Clear();
-                                status = results.All(result => result.Errors.Count == 0 && result.SkippedRepositories.Count == 0)
-                                    ? "No eligible artifacts remain." : "Cleanup check failed.";
+                                status = (results.All(result => result.Errors.Count == 0 && result.SkippedRepositories.Count == 0)
+                                    ? "No eligible artifacts remain." : "Cleanup check failed.", null);
                             }
                         }
                     }
@@ -541,7 +564,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                         if (isCurrent)
                         {
                             errors.Add(ex.Message);
-                            status = "Cleanup check failed.";
+                            status = ("Cleanup check failed.", null);
                         }
                     }
                     finally
@@ -569,7 +592,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                         break;
                     marks.Clear();
                     CancelConfirmation();
-                    status = "";
+                    status = null;
                 }
                 else if (rows.Count == 0 || size.Height < 2)
                     continue;
@@ -598,7 +621,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                         continue;
                     marks.Toggle(row.Path);
                     CancelConfirmation();
-                    status = "";
+                    status = null;
                 }
                 else if (key == ConsoleKey.Enter && marks.HasMarks && calculationFinished && preparation is null)
                 {
@@ -620,7 +643,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                             Volatile.Write(ref workingRepository, repository.Path);
                             return cleaner.PrepareCleanup(preview, repository.Path, cancellationToken: token);
                         }).ToArray(), token);
-                        status = "";
+                        status = null;
                     }
                     else
                     {
@@ -630,7 +653,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                         foreach (var repository in pendingRepositories)
                             preparedPlans.Remove(repository);
 
-                        status = "Deleting artifacts";
+                        status = ("Deleting artifacts", null);
                         var removed = 0;
                         var previousErrors = errors.Count;
                         for (var i = 0; i < batch.Length; i++)
@@ -656,7 +679,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                                 if (changedProgress)
                                 {
                                     displayedProgress = count;
-                                    status = $"Deleted {removed + count} items";
+                                    status = ($"Deleted {removed + count} items", null);
                                 }
                                 Refresh(changedProgress);
                                 Thread.Sleep(50);
@@ -679,7 +702,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                         }
                         workingRepository = null;
                         RebuildRows();
-                        status = errors.Count > previousErrors ? "Cleanup finished with errors" : $"Saved {FormatSize(bytes)}";
+                        status = errors.Count > previousErrors ? ("Cleanup finished with errors", null) : ("Saved", bytes);
                     }
                 }
                 else

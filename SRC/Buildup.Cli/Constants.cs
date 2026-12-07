@@ -20,7 +20,8 @@ internal static class Constants
     public static readonly Style Size = new(foreground: Color.Cyan, background: null);
     public static readonly Style TotalSavedSize = new(foreground: Color.Cyan, background: null,
         decoration: Decoration.Bold);
-    public static readonly Style ConfirmationMessage = new(foreground: Color.Blue);
+    public static readonly Style ConfirmationMessage = new(foreground: Color.White);
+    public static readonly Style ConfirmDeletion = new(foreground: Color.Red);
     public static readonly Style CleanupSpinner = new(foreground: new Color(255, 0, 0));
     public static readonly Style SkippedLabel = new(foreground: Color.Yellow, background: null);
     public static readonly Style SkippedDetail = new(foreground: Color.Grey, background: null);

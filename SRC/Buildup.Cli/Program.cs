@@ -400,25 +400,30 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         var activeRepository = checking || preparation is null ? Volatile.Read(ref workingRepository) : null;
         var activeRow = activeRepository is null ? -1
             : rows.FindLastIndex(row => IsAtOrBelow(activeRepository, row.Path));
-        (string Prefix, string Size, string Action)? confirmation = null;
+        (string Repositories, string Size, string Action)? confirmation = null;
         if (marks.HasMarks)
         {
             var included = MarkedRepositories().ToArray();
             var total = checkedPlans is not null
                 ? FormatSize(checkedPlans.Sum(cleanup => cleanup.BytesToDelete))
                 : $"~{FormatSize(included.Sum(row => row.Bytes))}";
-            var action = checkedPlans is not null ? "Enter: delete"
+            var action = checkedPlans is not null ? "Enter: "
                 : checking ? "Checking cleanup"
                 : !calculationFinished ? "Waiting for estimates"
                 : included.Length > 0 ? "Enter: check" : "No repositories selected";
-            confirmation = ($"Marked {included.Length} repos | ", total, $" | {action}");
+            confirmation = ($"{included.Length} repos", total, action);
         }
 
-        void AppendConfirmation(Paragraph line, (string Prefix, string Size, string Action) message)
+        void AppendConfirmation(Paragraph line, (string Repositories, string Size, string Action) message)
         {
-            line.Append(message.Prefix, Constants.ConfirmationMessage)
+            line.Append("Marked ", Constants.ConfirmationMessage)
+                .Append(message.Repositories, Constants.Size)
+                .Append(" | ", Constants.ConfirmationMessage)
                 .Append(message.Size, Constants.Size)
+                .Append(" | ", Constants.ConfirmationMessage)
                 .Append(message.Action, Constants.ConfirmationMessage);
+            if (checkedPlans is not null)
+                line.Append("delete", Constants.ConfirmDeletion);
         }
 
         for (var i = firstVisible; i < firstVisible + count; i++)

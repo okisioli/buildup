@@ -302,14 +302,16 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     Task<CleanupPlan[]>? preparation = null;
     CancellationTokenSource? preparationCancellation = null;
     CleanupPlan[]? checkedPlans = null;
-    string[] pendingScopes = [];
+    string[] pendingRepositories = [];
+    string? workingRepository = null;
+    var repositories = plan.RepositoryRoots.ToHashSet(comparer);
     bool IsCalculating(string folder) => plan.RepositoryRoots
         .Any(repository => IsAtOrBelow(repository, folder) && !completed.Contains(repository));
 
     var preparedPlans = new Dictionary<string, CleanupPlan>(comparer);
     var revised = new Dictionary<string, FolderEstimate>(comparer);
     var expanded = new HashSet<string>(comparer);
-    var marked = new HashSet<string>(comparer);
+    var marks = new CleanupMarks(comparer);
     var allRows = CleanupFolders(plan, revised, plan.RepositoryRoots);
     var rows = VisibleRows();
     var saved = allRows.ToDictionary(row => row.Path, _ => 0L, comparer);
@@ -328,15 +330,9 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         preparationCancellation?.Cancel();
     }
 
-    bool HasMarkedAncestor(string path)
-    {
-        for (var parent = Path.GetDirectoryName(path); parent is not null; parent = Path.GetDirectoryName(parent))
-            if (marked.Contains(parent))
-                return true;
-        return false;
-    }
-
-    string[] MarkedScopes() => marked.Where(path => !HasMarkedAncestor(path)).Order(comparer).ToArray();
+    IEnumerable<(string Path, long Bytes, int Remaining, bool HasChildren)> MarkedRepositories() =>
+        allRows.Where(row => repositories.Contains(row.Path) && marks.Includes(row.Path)
+            && (row.Remaining > 0 || !completed.Contains(row.Path)));
 
     void UpdateCheckedTotals(CleanupPlan cleanup, HashSet<string>? deleted = null)
     {
@@ -357,7 +353,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         var newSelection = selectedPath is null ? -1
             : rows.FindIndex(row => comparer.Equals(row.Path, selectedPath));
         selected = newSelection >= 0 ? newSelection : Math.Clamp(selected, 0, Math.Max(0, rows.Count - 1));
-        marked.IntersectWith(allRows.Select(row => row.Path));
+        marks.Retain(allRows.Select(row => row.Path));
         foreach (var row in allRows)
             saved.TryAdd(row.Path, 0);
     }
@@ -381,7 +377,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     {
         animatedRows = false;
         if (height < 2)
-            return Line(marked.Count > 0 ? "Resize terminal (Esc clears marks)" : "Resize terminal (Esc exits)");
+            return Line(marks.HasMarks ? "Resize terminal (Esc clears marks)" : "Resize terminal (Esc exits)");
 
         // Leave a spare terminal row for the live renderer and always leave room for the selection.
         var showHeader = height >= 7;
@@ -404,17 +400,21 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         var spinner = Spinner.Known.Line.Frames[spinnerFrame] + " ";
         var checking = preparation is not null && preparationCancellation?.IsCancellationRequested == false;
         animatedRows = checking;
+        var activeRepository = checking || preparation is null ? Volatile.Read(ref workingRepository) : null;
+        var activeRow = activeRepository is null ? -1
+            : rows.FindLastIndex(row => IsAtOrBelow(activeRepository, row.Path));
         var confirmation = "";
-        if (marked.Count > 0)
+        if (marks.HasMarks)
         {
-            var scopes = MarkedScopes().ToHashSet(comparer);
+            var included = MarkedRepositories().ToArray();
             var total = checkedPlans is not null
                 ? FormatSize(checkedPlans.Sum(cleanup => cleanup.BytesToDelete))
-                : $"~{FormatSize(allRows.Where(row => scopes.Contains(row.Path)).Sum(row => row.Bytes))}";
+                : $"~{FormatSize(included.Sum(row => row.Bytes))}";
             var action = checkedPlans is not null ? "Enter: delete"
-                : checking ? spinner + "Checking cleanup"
-                : calculationFinished ? "Enter: check" : "Waiting for estimates";
-            confirmation = $"Marked {scopes.Count} | {total} | {action}";
+                : checking ? "Checking cleanup"
+                : !calculationFinished ? "Waiting for estimates"
+                : included.Length > 0 ? "Enter: check" : "No repositories selected";
+            confirmation = $"Marked {included.Length} repos | {total} | {action}";
         }
         for (var i = firstVisible; i < firstVisible + count; i++)
         {
@@ -422,11 +422,13 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             var label = FormatFolder(plan.RootPath, row.Path);
             var isSelected = i == selected;
             var calculating = IsCalculating(row.Path);
-            animatedRows |= calculating;
-            var marker = calculating ? spinner
+            var isWorking = i == activeRow;
+            animatedRows |= calculating || isWorking;
+            var marker = calculating || isWorking ? spinner
                 : row.HasChildren && (isSelected || expanded.Contains(row.Path)) ? "> " : "  ";
-            var markerStyle = calculating ? Constants.CalculatingSpinner : Style.Plain;
-            var pendingCleanup = marked.Contains(row.Path) || HasMarkedAncestor(row.Path);
+            var markerStyle = isWorking ? Constants.ConfirmationMessage
+                : calculating ? Constants.CalculatingSpinner : Style.Plain;
+            var pendingCleanup = marks.Includes(row.Path);
             var nameStyle = pendingCleanup
                 ? isSelected ? Constants.ConfirmationFolder : Constants.MarkedFolder
                 : calculating ? (isSelected ? Constants.SelectedCalculatingFolder : Constants.CalculatingFolder)
@@ -449,7 +451,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         }
         if (footerLines > 0)
         {
-            var help = marked.Count > 0 ? "Del: toggle mark | Esc: clear marks"
+            var help = marks.HasMarks ? "Del: toggle mark | Esc: clear marks"
                 : "Up/Down: move | +/-: tree | Del: mark | Esc: exit";
             var message = confirmation;
             if (status.Length > 0)
@@ -459,7 +461,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             var warnings = errors.Count + plan.SkippedRepositories.Count + plan.Errors.Count;
             if (warnings > 0)
                 message = message.Length > 0 ? $"{message} | {warnings} warnings on exit" : $"{warnings} warnings on exit";
-            lines.Add(Line(message.Length > 0 ? message : help, marked.Count > 0 ? Constants.ConfirmationMessage : Style.Plain));
+            lines.Add(Line(message.Length > 0 ? message : help, marks.HasMarks ? Constants.ConfirmationMessage : Style.Plain));
             if (footerLines == 2 && message.Length > 0)
                 lines.Add(Line(help));
         }
@@ -520,13 +522,13 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                                 errors.AddRange(result.SkippedRepositories);
                                 if (result.Errors.Count == 0 && result.SkippedRepositories.Count == 0
                                     && result.Entries.Count > 0)
-                                    preparedPlans[pendingScopes[i]] = result;
+                                    preparedPlans[pendingRepositories[i]] = result;
                             }
                             if (results.Any(result => result.Entries.Count > 0))
                                 checkedPlans = results;
                             else
                             {
-                                marked.Clear();
+                                marks.Clear();
                                 status = results.All(result => result.Errors.Count == 0 && result.SkippedRepositories.Count == 0)
                                     ? "No eligible artifacts remain." : "Cleanup check failed.";
                             }
@@ -547,6 +549,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                         preparation = null;
                         preparationCancellation.Dispose();
                         preparationCancellation = null;
+                        workingRepository = null;
                         changed = true;
                     }
                 }
@@ -562,9 +565,9 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                     break;
                 if (key == ConsoleKey.Escape)
                 {
-                    if (marked.Count == 0)
+                    if (!marks.HasMarks)
                         break;
-                    marked.Clear();
+                    marks.Clear();
                     CancelConfirmation();
                     status = "";
                 }
@@ -591,62 +594,90 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 else if (key == ConsoleKey.Delete)
                 {
                     var row = rows[selected];
-                    if (!marked.Remove(row.Path))
-                    {
-                        if (row.Remaining == 0 && !IsCalculating(row.Path))
-                            continue;
-                        marked.Add(row.Path);
-                    }
+                    if (!marks.Includes(row.Path) && row.Remaining == 0 && !IsCalculating(row.Path))
+                        continue;
+                    marks.Toggle(row.Path);
                     CancelConfirmation();
                     status = "";
                 }
-                else if (key == ConsoleKey.Enter && marked.Count > 0 && calculationFinished && preparation is null)
+                else if (key == ConsoleKey.Enter && marks.HasMarks && calculationFinished && preparation is null)
                 {
                     if (checkedPlans is null)
                     {
-                        pendingScopes = MarkedScopes();
-                        var batch = pendingScopes.Select(path => (Path: path, Cached: preparedPlans.GetValueOrDefault(path))).ToArray();
+                        pendingRepositories = MarkedRepositories().Select(row => row.Path).ToArray();
+                        if (pendingRepositories.Length == 0)
+                            continue;
+                        var batch = pendingRepositories.Select(path =>
+                            (Path: path, Cached: preparedPlans.GetValueOrDefault(path))).ToArray();
                         var preview = plan;
                         preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
                         var token = preparationCancellation.Token;
-                        preparation = Task.Run(() => batch.Select(scope => scope.Cached
-                            ?? cleaner.PrepareCleanup(preview, scope.Path, cancellationToken: token)).ToArray(), token);
+                        preparation = Task.Run(() => batch.Select(repository =>
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (repository.Cached is not null)
+                                return repository.Cached;
+                            Volatile.Write(ref workingRepository, repository.Path);
+                            return cleaner.PrepareCleanup(preview, repository.Path, cancellationToken: token);
+                        }).ToArray(), token);
                         status = "";
                     }
                     else
                     {
                         var batch = checkedPlans;
                         checkedPlans = null;
-                        marked.Clear();
-                        foreach (var path in preparedPlans.Keys.Where(path => pendingScopes.Any(scope =>
-                            IsAtOrBelow(path, scope) || IsAtOrBelow(scope, path))).ToArray())
-                            preparedPlans.Remove(path);
+                        marks.Clear();
+                        foreach (var repository in pendingRepositories)
+                            preparedPlans.Remove(repository);
 
                         status = "Deleting artifacts";
-                        Refresh(true);
                         var removed = 0;
                         var previousErrors = errors.Count;
-                        foreach (var cleanup in batch)
+                        for (var i = 0; i < batch.Length; i++)
                         {
+                            var cleanup = batch[i];
+                            if (cleanup.Entries.Count == 0)
+                                continue;
+                            workingRepository = pendingRepositories[i];
+                            Refresh(true);
+
+                            var deletedEntries = new List<CleanupEntry>();
+                            var progress = 0;
+                            var displayedProgress = 0;
+                            var deletion = Task.Run(() => cleaner.Delete(cleanup, onDeleted: entry =>
+                            {
+                                deletedEntries.Add(entry);
+                                Volatile.Write(ref progress, deletedEntries.Count);
+                            }));
+                            while (!deletion.IsCompleted)
+                            {
+                                var count = Volatile.Read(ref progress);
+                                var changedProgress = count - displayedProgress >= 128;
+                                if (changedProgress)
+                                {
+                                    displayedProgress = count;
+                                    status = $"Deleted {removed + count} items";
+                                }
+                                Refresh(changedProgress);
+                                Thread.Sleep(50);
+                            }
+                            var result = deletion.GetAwaiter().GetResult();
                             var deleted = new HashSet<string>(comparer);
-                            var result = cleaner.Delete(cleanup, onDeleted: entry =>
+                            foreach (var entry in deletedEntries)
                             {
                                 deleted.Add(entry.Path);
-                                foreach (var row in allRows)
-                                    if (IsAtOrBelow(entry.Path, row.Path))
-                                        saved[row.Path] += entry.Bytes;
-                                if (++removed % 128 == 0)
-                                {
-                                    status = $"Deleted {removed} items";
-                                    Refresh(true);
-                                }
-                            });
+                                for (var path = entry.Path; path is not null; path = Path.GetDirectoryName(path))
+                                    if (saved.TryGetValue(path, out var previous))
+                                        saved[path] = previous + entry.Bytes;
+                            }
+                            removed += deleted.Count;
                             files += result.Files;
                             directories += result.Directories;
                             bytes += result.BytesDeleted;
                             errors.AddRange(result.Errors);
                             UpdateCheckedTotals(cleanup, deleted);
                         }
+                        workingRepository = null;
                         RebuildRows();
                         status = errors.Count > previousErrors ? "Cleanup finished with errors" : $"Saved {FormatSize(bytes)}";
                     }

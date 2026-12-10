@@ -329,11 +329,13 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
         cancellationToken: cancellation.Token));
     var animation = System.Diagnostics.Stopwatch.StartNew();
     var calculationFinished = false;
-    Task<CleanupPlan[]>? preparation = null;
+    Task<CleanupPlan>? preparation = null;
     CancellationTokenSource? preparationCancellation = null;
-    CleanupPlan[]? checkedPlans = null;
-    string[] pendingRepositories = [];
-    var checkedRepositories = 0;
+    string? preparationRepository = null;
+    var verificationStarted = false;
+    string[] verificationRepositories = [];
+    var verificationResults = new Dictionary<string, CleanupPlan?>(comparer);
+    (string Repository, CleanupPlan Plan)[]? checkedBatch = null;
     var deleting = false;
     long deletionFileTotal = 0;
     long deletionFilesProcessed = 0;
@@ -358,15 +360,101 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
     (string Text, long? Size)? status = null;
     var animatedRows = false;
 
-    void CancelConfirmation()
+    void ResetVerification()
     {
-        checkedPlans = null;
+        verificationStarted = false;
+        verificationRepositories = [];
+        verificationResults.Clear();
+        checkedBatch = null;
         preparationCancellation?.Cancel();
     }
 
     IEnumerable<(string Path, long Bytes, int Remaining, bool HasChildren)> MarkedRepositories() =>
         allRows.Where(row => repositories.Contains(row.Path) && marks.Includes(row.Path)
             && (row.Remaining > 0 || !completed.Contains(row.Path)));
+
+    void UpdateVerificationMarks()
+    {
+        verificationRepositories = MarkedRepositories().Select(row => row.Path).ToArray();
+        checkedBatch = null;
+        if (verificationRepositories.Length == 0)
+            ResetVerification();
+        else if (preparationRepository is not null && !verificationRepositories.Contains(preparationRepository, comparer))
+            preparationCancellation?.Cancel();
+    }
+
+    bool AdvanceVerification()
+    {
+        var changed = false;
+        if (preparation is { IsCompleted: true })
+        {
+            var source = preparationCancellation!;
+            var repository = preparationRepository!;
+            try
+            {
+                var result = preparation.GetAwaiter().GetResult();
+                if (!source.IsCancellationRequested)
+                {
+                    verificationResults[repository] = result;
+                    errors.AddRange(result.Errors);
+                    errors.AddRange(result.SkippedRepositories);
+                    if (result.Entries.Count > 0 && result.Errors.Count == 0 && result.SkippedRepositories.Count == 0)
+                        preparedPlans[repository] = result;
+                }
+            }
+            catch (OperationCanceledException) when (source.IsCancellationRequested) { }
+            catch (Exception ex) when (IsVerificationError(ex))
+            {
+                if (!source.IsCancellationRequested)
+                {
+                    verificationResults[repository] = null;
+                    errors.Add(ex.Message);
+                }
+            }
+            finally
+            {
+                preparation = null;
+                preparationRepository = null;
+                preparationCancellation = null;
+                source.Dispose();
+                changed = true;
+            }
+        }
+
+        if (!verificationStarted || checkedBatch is not null || preparation is not null)
+            return changed;
+
+        foreach (var repository in verificationRepositories)
+        {
+            if (verificationResults.ContainsKey(repository))
+                continue;
+            if (preparedPlans.TryGetValue(repository, out var cached))
+            {
+                verificationResults[repository] = cached;
+                continue;
+            }
+
+            var preview = plan;
+            preparationRepository = repository;
+            preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+            var token = preparationCancellation.Token;
+            preparation = Task.Run(() => cleaner.PrepareCleanup(preview, repository, cancellationToken: token), token);
+            return true;
+        }
+
+        var current = verificationRepositories.Select(path => (Repository: path, Plan: verificationResults[path])).ToArray();
+        checkedBatch = current.Where(item => item.Plan is { Entries.Count: > 0 })
+            .Select(item => (item.Repository, item.Plan!)).ToArray();
+        if (checkedBatch.Length == 0)
+        {
+            var failed = current.Any(item => item.Plan is null
+                || item.Plan.Errors.Count > 0 || item.Plan.SkippedRepositories.Count > 0);
+            marks.Clear();
+            ResetVerification();
+            status = (failed ? "Cleanup check failed." : "No eligible artifacts remain.", null);
+        }
+        return true;
+    }
 
     bool CanSelect(int index)
     {
@@ -461,7 +549,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
             return new TerminalLine(Line(deleting ? "Deleting artifacts"
                 : marks.HasMarks ? "Resize terminal (Esc clears marks)" : "Resize terminal (Esc exits)"));
 
-        var checking = preparation is not null && preparationCancellation?.IsCancellationRequested == false;
+        var checking = verificationStarted && checkedBatch is null;
         var warnings = errors.Count + plan.SkippedRepositories.Count + plan.Errors.Count;
         var hasProgress = checking || deleting;
         var hasStatus = hasProgress || marks.HasMarks || status.HasValue || !calculationFinished || warnings > 0;
@@ -489,17 +577,18 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
 
         var spinner = Spinner.Known.Line.Frames[spinnerFrame] + " ";
         animatedRows = hasProgress;
-        var activeRepository = checking || preparation is null ? Volatile.Read(ref workingRepository) : null;
+        var activeRepository = deleting ? workingRepository
+            : checking && preparationCancellation?.IsCancellationRequested == false ? preparationRepository : null;
         var activeRow = activeRepository is null ? -1
             : rows.FindLastIndex(row => IsAtOrBelow(activeRepository, row.Path));
         (string Repositories, string Size, string Action)? confirmation = null;
         if (marks.HasMarks && !checking)
         {
             var included = MarkedRepositories().ToArray();
-            var total = checkedPlans is not null
-                ? FormatSize(checkedPlans.Sum(cleanup => cleanup.BytesToDelete))
+            var total = checkedBatch is not null
+                ? FormatSize(checkedBatch.Sum(item => item.Plan.BytesToDelete))
                 : $"~{FormatSize(included.Sum(row => row.Bytes))}";
-            var action = checkedPlans is not null ? "Enter: "
+            var action = checkedBatch is not null ? "Enter: "
                 : !calculationFinished ? "Waiting for estimates"
                 : included.Length > 0 ? "Enter: check" : "No repositories selected";
             confirmation = ($"{included.Length} repos", total, action);
@@ -511,8 +600,9 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 AppendProgressBar(line, "Deleting", Interlocked.Read(ref deletionFilesProcessed),
                     deletionFileTotal, availableWidth);
             else
-                AppendProgressBar(line, "Checking", Volatile.Read(ref checkedRepositories),
-                    pendingRepositories.Length, availableWidth);
+                AppendProgressBar(line, "Checking", verificationRepositories.Count(path =>
+                    verificationResults.ContainsKey(path) || preparedPlans.ContainsKey(path)),
+                    verificationRepositories.Length, availableWidth);
         }
 
         void AppendConfirmation(Paragraph line, (string Repositories, string Size, string Action) message)
@@ -523,7 +613,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 .Append(message.Size, Constants.Size)
                 .Append(" | ", Constants.ConfirmationMessage)
                 .Append(message.Action, Constants.ConfirmationMessage);
-            if (checkedPlans is not null)
+            if (checkedBatch is not null)
                 line.Append("delete", Constants.ConfirmDeletion);
         }
 
@@ -652,58 +742,14 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                     RebuildRows();
                     changed = true;
                 }
-                if (preparation is { IsCompleted: true })
-                {
-                    var isCurrent = !preparationCancellation!.IsCancellationRequested;
-                    try
-                    {
-                        var results = preparation.GetAwaiter().GetResult();
-                        if (isCurrent)
-                        {
-                            for (var i = 0; i < results.Length; i++)
-                            {
-                                var result = results[i];
-                                errors.AddRange(result.Errors);
-                                errors.AddRange(result.SkippedRepositories);
-                                if (result.Errors.Count == 0 && result.SkippedRepositories.Count == 0
-                                    && result.Entries.Count > 0)
-                                    preparedPlans[pendingRepositories[i]] = result;
-                            }
-                            if (results.Any(result => result.Entries.Count > 0))
-                                checkedPlans = results;
-                            else
-                            {
-                                marks.Clear();
-                                status = (results.All(result => result.Errors.Count == 0 && result.SkippedRepositories.Count == 0)
-                                    ? "No eligible artifacts remain." : "Cleanup check failed.", null);
-                            }
-                        }
-                    }
-                    catch (OperationCanceledException) when (preparationCancellation.IsCancellationRequested) { }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-                        or InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException)
-                    {
-                        if (isCurrent)
-                        {
-                            errors.Add(ex.Message);
-                            status = ("Cleanup check failed.", null);
-                        }
-                    }
-                    finally
-                    {
-                        preparation = null;
-                        preparationCancellation.Dispose();
-                        preparationCancellation = null;
-                        workingRepository = null;
-                        changed = true;
-                    }
-                }
-                Refresh(changed);
+                // Handle queued input under the state that was visible when it arrived.
                 if (!Console.KeyAvailable)
                 {
+                    Refresh(AdvanceVerification() || changed);
                     Thread.Sleep(50);
                     continue;
                 }
+                Refresh(changed);
                 var input = Console.ReadKey(intercept: true);
                 var key = input.Key;
                 if (IsControlC(input))
@@ -713,7 +759,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                     if (!marks.HasMarks)
                         break;
                     marks.Clear();
-                    CancelConfirmation();
+                    ResetVerification();
                     status = null;
                 }
                 else if (Navigate(input, size.Height))
@@ -729,43 +775,26 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                     if (!marks.Includes(row.Path) && row.Remaining == 0 && !IsCalculating(row.Path))
                         continue;
                     marks.Toggle(row.Path);
-                    CancelConfirmation();
+                    if (verificationStarted)
+                        UpdateVerificationMarks();
                     status = null;
                 }
-                else if (key == ConsoleKey.Enter && marks.HasMarks && calculationFinished && preparation is null)
+                else if (key == ConsoleKey.Enter && marks.HasMarks && calculationFinished)
                 {
-                    if (checkedPlans is null)
+                    if (!verificationStarted)
                     {
-                        pendingRepositories = MarkedRepositories().Select(row => row.Path).ToArray();
-                        if (pendingRepositories.Length == 0)
-                            continue;
-                        var batch = pendingRepositories.Select(path =>
-                            (Path: path, Cached: preparedPlans.GetValueOrDefault(path))).ToArray();
-                        var preview = plan;
-                        preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
-                        var token = preparationCancellation.Token;
-                        checkedRepositories = 0;
-                        preparation = Task.Run(() => batch.Select(repository =>
-                        {
-                            token.ThrowIfCancellationRequested();
-                            Volatile.Write(ref workingRepository, repository.Cached is null ? repository.Path : null);
-                            var result = repository.Cached
-                                ?? cleaner.PrepareCleanup(preview, repository.Path, cancellationToken: token);
-                            Interlocked.Increment(ref checkedRepositories);
-                            return result;
-                        }).ToArray(), token);
+                        verificationStarted = true;
+                        UpdateVerificationMarks();
                         status = null;
                     }
-                    else
+                    else if (checkedBatch is not null)
                     {
-                        var batch = checkedPlans.Select((cleanup, index) =>
-                            (Plan: cleanup, Repository: pendingRepositories[index],
-                                Files: cleanup.Entries.Count(entry => !entry.IsDirectory)))
-                            .Where(item => item.Plan.Entries.Count > 0).ToArray();
-                        checkedPlans = null;
+                        var batch = checkedBatch.Select(item => (item.Plan, item.Repository,
+                            Files: item.Plan.Entries.Count(entry => !entry.IsDirectory))).ToArray();
+                        foreach (var item in batch)
+                            preparedPlans.Remove(item.Repository);
                         marks.Clear();
-                        foreach (var repository in pendingRepositories)
-                            preparedPlans.Remove(repository);
+                        ResetVerification();
 
                         status = null;
                         deleting = true;
@@ -857,8 +886,7 @@ static (CleanupResult Result, CleanupPreview Preview) PickFolders(
                 preparation.GetAwaiter().GetResult();
             }
             catch (OperationCanceledException) when (preparationCancellation!.IsCancellationRequested) { }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-                or InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException)
+            catch (Exception ex) when (IsVerificationError(ex))
             {
                 errors.Add(ex.Message);
             }
@@ -878,6 +906,10 @@ static (int Width, int Height) TerminalSize() => (AnsiConsole.Profile.Width, Ans
 
 static bool IsControlC(ConsoleKeyInfo input) =>
     input.Key == ConsoleKey.C && input.Modifiers.HasFlag(ConsoleModifiers.Control);
+
+static bool IsVerificationError(Exception error) =>
+    error is IOException or UnauthorizedAccessException or InvalidOperationException
+        or System.ComponentModel.Win32Exception or ArgumentException;
 
 static void AppendProgressBar(Paragraph line, string operation, long done, long total, int availableWidth)
 {

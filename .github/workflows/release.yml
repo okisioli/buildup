@@ -9,7 +9,7 @@ jobs:
   release:
     permissions:
       contents: write
-    uses: okisioli/welcome-home/.github/workflows/dotnet-aot-release.yml@0591769b5d248f6d52cd2ee0bbe5b8982b22f4e1
+    uses: okisioli/welcome-home/.github/workflows/dotnet-aot-release.yml@07affb9beaf48fdb613136a25359fe597a8df5ca
     with:
       app-project: SRC/Buildup.Cli/Buildup.Cli.csproj
       smoke-test-help: true

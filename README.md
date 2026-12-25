@@ -2,14 +2,6 @@
 
 - // TO BE ADDED
 
-## Publishing a release
-
-Set `<Version>` in `SRC/Buildup.Cli/Buildup.Cli.csproj` and merge the version
-bump into `main`. On GitHub, open **Actions → Release → Run workflow** and
-select `main`. The workflow uses the version from the selected commit and
-publishes six Native AOT archives after their smoke checks pass. It tags that
-commit as `v<Version>`. A successful run publishes a release.
-
 # Behavior
 
 - If the current folder is a repo root, Buildup scans that repo. It preserves nested repos. To clean a nested repo, run Buildup from inside it.

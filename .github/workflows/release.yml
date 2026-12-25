@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  build:
+    name: Build ${{ matrix.runtime }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runtime: win-x64
+            runner: windows-latest
+          - runtime: win-arm64
+            runner: windows-11-arm
+          - runtime: linux-x64
+            runner: ubuntu-22.04
+          - runtime: linux-arm64
+            runner: ubuntu-22.04-arm
+          - runtime: osx-x64
+            runner: macos-15-intel
+          - runtime: osx-arm64
+            runner: macos-15
+    env:
+      RUNTIME: ${{ matrix.runtime }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish Native AOT binary
+        run: dotnet publish SRC/Buildup.Cli/Buildup.Cli.csproj -c Release -r ${{ matrix.runtime }} -m:1 -warnaserror
+      - name: Smoke test and package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $binary = "Build/publish/$env:RUNTIME/buildup.exe"
+          & $binary --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -LiteralPath $binary -DestinationPath "buildup-$env:RUNTIME.zip"
+      - name: Smoke test and package Linux or macOS binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          "Build/publish/$RUNTIME/buildup" --help
+          tar -czf "buildup-$RUNTIME.tar.gz" -C "Build/publish/$RUNTIME" buildup
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buildup-${{ matrix.runtime }}
+          path: buildup-${{ matrix.runtime }}.*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: buildup-*
+          path: archives
+          merge-multiple: true
+      - name: Tag the built commit and publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(dotnet msbuild SRC/Buildup.Cli/Buildup.Cli.csproj -p:Configuration=Release -getProperty:Version)"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::The CLI Version must use X.Y.Z format."
+            exit 1
+          fi
+
+          tag="v$version"
+          git push origin "$GITHUB_SHA:refs/tags/$tag"
+          gh release create "$tag" archives/buildup-*.zip archives/buildup-*.tar.gz \
+            --verify-tag --title "$tag" --generate-notes --repo "$GITHUB_REPOSITORY"

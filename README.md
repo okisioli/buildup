@@ -1,10 +1,10 @@
 ## 💡 The purpose
 
-As you and your agents code, compile and run, your **source folders*** inevitably start to **accumulate artifacts that take up space**. Of course, you can use `git clean` per repository, or let your agent clean up after itself through its UI or instructions. Or...
+As you and your agents code, compile and run, your **source folders** inevitably start to **accumulate artifacts that take up space**. Of course, you can use `git clean` per repository, or let your agent clean up after itself through its UI or instructions. Or...
 
 👉 Use this simple CLI tool to **bulk-clean build artifacts** and other git-ignored files across **multiple repos at once**.
 
-> *This is depending on the configured build output paths, of course
+<img width="862" height="358" alt="buildup" src="https://github.com/user-attachments/assets/cf749050-5ad1-4094-8df6-4cc75f7e6ee9" />
 
 ## 📦 Installation & usage
 

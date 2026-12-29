@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using Okisioli.Internals.Git;
 
 namespace Buildup.Core;
 
@@ -73,7 +74,7 @@ public sealed partial class ArtifactCleaner
                 try
                 {
                     Publish(activity: "Asking Git for ignored files");
-                    var ignoredFiles = IgnoredPaths(repository, false, token);
+                    var ignoredFiles = RepositoryQueries.ListIgnoredPaths(repository, cancellationToken: token);
                     foreach (var path in ignoredFiles)
                     {
                         token.ThrowIfCancellationRequested();
@@ -102,7 +103,7 @@ public sealed partial class ArtifactCleaner
                     if (candidates == 0)
                     {
                         Publish(activity: "Checking for ignored folders");
-                        foreach (var path in IgnoredPaths(repository, true, token))
+                        foreach (var path in RepositoryQueries.ListIgnoredPaths(repository, includeDirectories: true, cancellationToken: token))
                         {
                             token.ThrowIfCancellationRequested();
                             try

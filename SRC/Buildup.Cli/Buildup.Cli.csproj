@@ -8,6 +8,7 @@
     <PublishDir>$(MSBuildThisFileDirectory)../../Build/publish/$(RuntimeIdentifier)/</PublishDir>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Okisioli.Internals.Git" />
     <PackageReference Include="Spectre.Console" />
     <ProjectReference Include="../Buildup.Core/Buildup.Core.csproj" />
   </ItemGroup>

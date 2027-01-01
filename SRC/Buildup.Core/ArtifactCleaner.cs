@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Okisioli.Internals.Git;
 
 namespace Buildup.Core;
 
@@ -14,17 +15,10 @@ public sealed partial class ArtifactCleaner
     /// <summary>Discovers repositories without preparing their deletion inventories.</summary>
     public CleanupPreview Prepare(string rootPath, Action<string>? onScanning = null)
     {
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
-        if (!Directory.Exists(root))
-            throw new DirectoryNotFoundException(root);
-        if (IsLink(root))
-            throw new ArgumentException("The scan root must not be a symbolic link or junction.", nameof(rootPath));
-        var errors = new List<string>();
-        var candidates = new HashSet<string>(PathComparer);
-        var metadata = new HashSet<string>(PathComparer);
-        Discover(root, candidates, metadata, errors, onScanning);
-        return new CleanupPreview(root, candidates, metadata, Array.Empty<FolderEstimate>(),
-            errors.AsReadOnly(), Array.Empty<string>());
+        var scan = RepositoryDiscovery.Scan(rootPath, onScanning);
+        return new CleanupPreview(scan.RootPath, scan.RepositoryRoots.ToHashSet(PathComparer),
+            scan.MetadataDirectories.ToHashSet(PathComparer), Array.Empty<FolderEstimate>(),
+            scan.Errors, Array.Empty<string>());
     }
 
     /// <summary>Validates and inventories only the selected scope, before confirmation.</summary>
@@ -50,33 +44,33 @@ public sealed partial class ArtifactCleaner
             cancellationToken.ThrowIfCancellationRequested();
             EnsureWithinScan(repository, preview.RootPath);
             onDetail?.Invoke($"{repository}\n  Checking working-tree root");
-            var topLevel = Git(repository, cancellationToken, "rev-parse", "--show-toplevel");
-            if (topLevel.ExitCode != 0 || !PathComparer.Equals(repository,
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(topLevel.Output.TrimEnd('\r', '\n')))))
+            try
+            {
+                var topLevel = RepositoryQueries.GetWorkingTreeRoot(repository, cancellationToken);
+                if (!PathComparer.Equals(repository, topLevel))
+                {
+                    SkipRepository("not a Git working-tree root");
+                    continue;
+                }
+
+                onDetail?.Invoke($"{repository}\n  Locating Git metadata");
+                metadata.Add(RepositoryQueries.GetGitDirectory(repository, cancellationToken));
+                onDetail?.Invoke($"{repository}\n  Locating Git metadata");
+                metadata.Add(RepositoryQueries.GetCommonGitDirectory(repository, cancellationToken));
+            }
+            catch (InvalidOperationException ex)
+            {
+                SkipRepository(ex.Message);
+                continue;
+            }
+            repositories.Add(repository);
+
+            void SkipRepository(string reason)
             {
                 // Keep rejected roots protected even when an ancestor repository ignores them.
                 metadata.Add(repository);
-                var reason = topLevel.ExitCode != 0 ? topLevel.Error.Trim() : "not a Git working-tree root";
                 skippedRepositories.Add($"Skipping folder {repository}: {reason}");
-                continue;
             }
-
-            var valid = true;
-            foreach (var option in new[] { "--absolute-git-dir", "--git-common-dir" })
-            {
-                onDetail?.Invoke($"{repository}\n  Locating Git metadata");
-                var location = Git(repository, cancellationToken, "rev-parse", "--path-format=absolute", option);
-                if (location.ExitCode != 0)
-                {
-                    metadata.Add(repository);
-                    skippedRepositories.Add($"Skipping folder {repository}: {location.Error.Trim()}");
-                    valid = false;
-                    break;
-                }
-                metadata.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(location.Output.TrimEnd('\r', '\n'))));
-            }
-            if (valid)
-                repositories.Add(repository);
         }
         var prepared = new CleanupPlan(root, repositories, metadata, Array.Empty<CleanupEntry>(), 0,
             errors.AsReadOnly(), skippedRepositories.AsReadOnly());
@@ -127,14 +121,16 @@ public sealed partial class ArtifactCleaner
             {
                 // Git supplies untracked ignored paths, so tracked files are never candidates.
                 ReportDetail(repository, "Asking Git for ignored files", force: true);
-                var ignoredFiles = IgnoredPaths(repository, false, cancellationToken, folder);
+                var scope = IsWithin(folder, repository) ? folder : null;
+                var ignoredFiles = RepositoryQueries.ListIgnoredPaths(repository, scope: scope, cancellationToken: cancellationToken);
                 ReportDetail(repository, "Asking Git for ignored folders", force: true);
-                var ignoredDirectories = IgnoredPaths(repository, true, cancellationToken, folder);
+                var ignoredDirectories = RepositoryQueries.ListIgnoredPaths(repository, includeDirectories: true,
+                    scope: scope, cancellationToken: cancellationToken);
                 var directoryCandidates = new HashSet<string>(PathComparer);
                 var removed = new HashSet<string>(PathComparer);
                 var safeDirectories = new Dictionary<string, bool>(PathComparer);
 
-                ReportDetail(repository, $"Measuring {ignoredFiles.Length:N0} ignored files", force: true);
+                ReportDetail(repository, $"Measuring {ignoredFiles.Count:N0} ignored files", force: true);
                 foreach (var path in ignoredFiles)
                 {
                     ReportDetail(repository, "Measuring ignored files", path);
@@ -211,8 +207,9 @@ public sealed partial class ArtifactCleaner
             try
             {
                 // Recheck ignore rules and tracked status after confirmation. Only approved paths are eligible.
-                var ignored = new HashSet<string>(IgnoredPaths(repository, false), PathComparer);
-                var ignoredDirectories = IgnoredPaths(repository, true).Where(Directory.Exists).ToArray();
+                var ignored = RepositoryQueries.ListIgnoredPaths(repository).ToHashSet(PathComparer);
+                var ignoredDirectories = RepositoryQueries.ListIgnoredPaths(repository, includeDirectories: true)
+                    .Where(Directory.Exists).ToArray();
                 foreach (var entry in entries)
                 {
                     try
@@ -263,54 +260,6 @@ public sealed partial class ArtifactCleaner
         return new CleanupResult(files, directories, bytesDeleted, errors.AsReadOnly());
     }
 
-    private static void Discover(string path, HashSet<string> repositories, HashSet<string> metadata,
-        List<string> errors, Action<string>? onScanning)
-    {
-        onScanning?.Invoke(path);
-        try
-        {
-            if (HasGitMarker(path))
-            {
-                repositories.Add(path);
-                return;
-            }
-            // Bare repositories have no worktree to clean. Do not enter their object database.
-            if (IsGitDirectory(path))
-            {
-                metadata.Add(path);
-                return;
-            }
-            foreach (var directory in Directory.EnumerateDirectories(path))
-            {
-                if (!IsGitMetadata(directory) && !IsLink(directory))
-                    Discover(directory, repositories, metadata, errors, onScanning);
-            }
-        }
-        catch (Exception ex) when (IsFileSystemError(ex))
-        {
-            errors.Add($"{path}: {ex.Message}");
-        }
-    }
-
-    private static string[] IgnoredPaths(string repository, bool directories, CancellationToken cancellationToken = default,
-        string? folder = null)
-    {
-        var arguments = new List<string> { "--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard", "-z" };
-        if (directories)
-            arguments.Add("--directory");
-        if (folder is not null && IsWithin(folder, repository))
-        {
-            arguments.Add("--");
-            arguments.Add(Path.GetRelativePath(repository, folder));
-        }
-        var result = Git(repository, cancellationToken, arguments.ToArray());
-        if (result.ExitCode != 0)
-            throw new InvalidOperationException(result.Error.Trim());
-        return result.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-            .Select(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(repository, path))))
-            .ToArray();
-    }
-
     private static void CollectDirectories(string path, string repository, HashSet<string> metadata,
         Dictionary<string, bool> safeDirectories, HashSet<string> candidates, List<string> errors,
         Action<string>? onDirectory = null)
@@ -350,28 +299,12 @@ public sealed partial class ArtifactCleaner
         var safe = PathComparer.Equals(directory, repository)
             ? !IsGitMetadata(directory) && !IsLink(directory)
             : IsSafeDirectory(Path.GetDirectoryName(directory)!, repository, safeDirectories) && !IsGitMetadata(directory)
-                && !IsLink(directory) && !HasGitMarker(directory) && !IsGitDirectory(directory);
+                && !IsLink(directory) && !RepositoryDiscovery.HasGitMarker(directory)
+                && !RepositoryDiscovery.IsGitMetadataDirectory(directory);
         if (safeDirectories is not null)
             safeDirectories[directory] = safe;
         return safe;
     }
-
-    private static bool HasGitMarker(string directory)
-    {
-        try
-        {
-            File.GetAttributes(Path.Combine(directory, ".git"));
-            return true;
-        }
-        catch (FileNotFoundException)
-        {
-            return false;
-        }
-    }
-
-    private static bool IsGitDirectory(string path) => File.Exists(Path.Combine(path, "HEAD"))
-        && ((Directory.Exists(Path.Combine(path, "objects")) && Directory.Exists(Path.Combine(path, "refs")))
-            || File.Exists(Path.Combine(path, "commondir")));
 
     private static bool IsWithin(string path, string parent) =>
         path.StartsWith(Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar,
@@ -384,46 +317,4 @@ public sealed partial class ArtifactCleaner
         (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
 
     private static bool IsFileSystemError(Exception ex) => ex is IOException or UnauthorizedAccessException;
-
-    private static (int ExitCode, string Output, string Error) Git(string directory, params string[] arguments)
-        => Git(directory, CancellationToken.None, arguments);
-
-    private static (int ExitCode, string Output, string Error) Git(string directory,
-        CancellationToken cancellationToken, params string[] arguments)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var startInfo = new ProcessStartInfo("git")
-        {
-            WorkingDirectory = directory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8,
-            StandardErrorEncoding = System.Text.Encoding.UTF8
-        };
-        // Ambient Git overrides must not redirect reads to another working tree or index.
-        foreach (var name in startInfo.Environment.Keys
-            .Where(name => name.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToArray())
-            startInfo.Environment.Remove(name);
-        foreach (var argument in arguments)
-            startInfo.ArgumentList.Add(argument);
-        using var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Could not start Git.");
-        var output = process.StandardOutput.ReadToEndAsync();
-        var error = process.StandardError.ReadToEndAsync();
-        try
-        {
-            process.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
-        }
-        catch (OperationCanceledException)
-        {
-            if (!process.HasExited)
-                process.Kill();
-            process.WaitForExit();
-            Task.WhenAll(output, error).GetAwaiter().GetResult();
-            throw;
-        }
-        return (process.ExitCode, output.GetAwaiter().GetResult(), error.GetAwaiter().GetResult());
-    }
 }

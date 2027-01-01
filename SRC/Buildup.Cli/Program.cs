@@ -1,4 +1,5 @@
 using Buildup.Core;
+using Okisioli.Internals.Git;
 using Spectre.Console;
 using Spectre.Console.Rendering;
 
@@ -38,7 +39,7 @@ try
 {
     var cleaner = new ArtifactCleaner();
     var currentDirectory = Directory.GetCurrentDirectory();
-    var root = FindContainingRepository(currentDirectory) ?? currentDirectory;
+    var root = RepositoryDiscovery.FindContainingRepository(currentDirectory) ?? currentDirectory;
     var animate = interactiveScreen;
     var plan = Scan(cleaner, root, animate, cancellation.Token);
     cancellation.Token.ThrowIfCancellationRequested();
@@ -131,20 +132,6 @@ finally
     if (interactiveScreen)
         Console.TreatControlCAsInput = previousTreatControlCAsInput;
     Console.CancelKeyPress -= cancelHandler;
-}
-
-static string? FindContainingRepository(string path)
-{
-    for (DirectoryInfo? folder = new(path); folder is not null; folder = folder.Parent)
-    {
-        // Do not widen cleanup scope across symbolic links or junctions.
-        if ((folder.Attributes & FileAttributes.ReparsePoint) != 0)
-            return null;
-        if (File.Exists(Path.Combine(folder.FullName, ".git"))
-            || Directory.Exists(Path.Combine(folder.FullName, ".git")))
-            return folder.FullName;
-    }
-    return null;
 }
 
 static CleanupPreview Scan(ArtifactCleaner cleaner, string root, bool animate, CancellationToken cancellationToken)
